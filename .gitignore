@@ -1,0 +1,11 @@
+runs/
+.venv/
+node_modules/
+remotion/out/
+.claude/tasks/**/checks/screens/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+tests/fixtures/out/
+.claude/tasks/**/STAGES.md.bak

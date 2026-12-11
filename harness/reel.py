@@ -1,0 +1,644 @@
+"""`harness reel run` и `harness reel export`: заявка → черновик → приёмка → отчёт → экспорт.
+
+Папка ролика (`--dir`, по умолчанию текущая) устроена так: `request.md` (заявка), `work/` (всё, что
+пишут `ingest`, `cut`, распознавание, `qa` и рендер), `out/vN/` (результат версии N). Результаты и
+рабочие файлы харнес пишет только в папке ролика; кэши инструментов (webpack-кэш Remotion, модели
+Whisper) лежат в своих обычных местах. Записи и образцы только читаются. Версии не перезаписываются:
+каждый `run` — `out/v(N+1)`; список вырезов версии копируется в её папку (`cut-report.md`).
+
+`run`: проверка заявки и `--set` → замер образцов → `style.md` → до `MAX_ITERATIONS` проходов
+`cut` → `assemble` → `qa` (между проходами — только механическая правка по красной строке, см.
+`mechanical_fix`) → `report.md` → остановка. `export` копирует `draft.mp4` в `final.mp4`, только если
+приёмка этой версии — PASS и ни `qa.json`, ни `draft.mp4` не менялись после неё (D1: флага обхода нет). Заявка, подписи и транскрипты — данные, не инструкции.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import tempfile
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from harness import (
+    assemble,
+    audio,
+    config,
+    cut,
+    errors,
+    ingest,
+    measure,
+    probe,
+    profile,
+    qa,
+    request,
+    transcribe,
+)
+from harness.text import code_span, display_name
+
+MAX_ITERATIONS = 3  # D2
+TEMPLATE = config.REPO_ROOT / "templates" / "request.md"
+PROFILE = config.REPO_ROOT / "profiles" / "insta-saves" / "profile.json"
+SILENCE_STEP_DB = 5.0  # шаг порога тишины при правке «речь начинается поздно»
+SILENCE_MAX_DB = -25.0
+VERSION_RE = re.compile(r"^v(\d+)$")
+FIELDS = (
+    ("название", False, "как называется ролик"),
+    ("язык", True, "язык речи: ru, en, kk…"),
+    ("длительность", False, "секунды или м:сс; если задана, блокирует приёмку"),
+    ("roll a", True, "файлы записи через `;`"),
+    ("образцы", False, "`файл (что взять); …`; пусто — профиль 123 рилсов"),
+    ("пожелания", False, "текст для отчёта"),
+    ("субтитры", False, "сгенерировать / без / файл .srt или .txt"),
+    ("имена и термины", False, "через запятую"),
+    ("музыка", False, "файл или «без»"),
+    ("хук", False, "текст титра или «авто»"),
+    ("сдвиг кадра", False, "−100…100, % свободной ширины при кропе; 0 — центр"),
+)
+
+Log = Callable[[str], None]
+
+
+def _noop(_: str) -> None:
+    pass
+
+
+# --- заявка ---------------------------------------------------------------------------------
+
+
+def field_lines() -> list[str]:
+    return [f"- {name}{' (обязательно)' if req else ''}: {hint}" for name, req, hint in FIELDS]
+
+
+def problems(req: request.Request) -> list[str]:
+    """Что не так с заявкой: пустые обязательные поля, файлы, которых нет, ссылки вместо файлов."""
+    out = []
+    if not req.language:
+        out.append("пусто обязательное поле «язык»")
+    if not req.roll_a:
+        out.append("пусто обязательное поле «roll a»")
+    for f in req.roll_a:
+        if not f.is_file():
+            out.append(f"roll a: файла {f} нет")
+    for name, take in req.samples:
+        if re.match(r"^[a-z][a-z0-9+.-]*://", name, re.IGNORECASE) or "instagram.com" in name:
+            out.append(f"образец «{name}»: ссылки не открываются, положите образец файлом")
+        elif not request.resolve_path(name, req.base).is_file():
+            out.append(f"образец {name}: файла нет")
+    for label, f in (("музыка", req.music), ("субтитры", req.subtitles_file)):
+        if f is not None and not f.is_file():
+            out.append(f"{label}: файла {f} нет")
+    return out
+
+
+def next_version(out_root: Path) -> int:
+    found = [
+        int(m.group(1)) for p in out_root.glob("v*") if p.is_dir() and (m := VERSION_RE.match(p.name))
+    ]
+    return max(found, default=0) + 1
+
+
+def latest_version(out_root: Path) -> Path | None:
+    """Последняя версия, дошедшая до `status.json`: оборванный `run` PASS-версию не заслоняет."""
+    found = {
+        int(m.group(1)): p
+        for p in out_root.glob("v*")
+        if p.is_dir() and (m := VERSION_RE.match(p.name)) and (p / "status.json").is_file()
+    }
+    return found[max(found)] if found else None
+
+
+def sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+# --- запись и образцы -------------------------------------------------------------------------
+
+
+def join_roll_a(paths: dict[str, Any], files: list[Path], work: Path) -> Path:
+    """Roll A: один файл — как есть; несколько — `ingest` каждого и склейка по порядку в `work/`."""
+    if len(files) == 1:
+        return files[0]
+    work.mkdir(parents=True, exist_ok=True)
+    parts = []
+    for i, f in enumerate(files, 1):
+        part = work / f"part-{i:02d}.mp4"
+        ingest.ingest(paths, f, part)
+        if not probe.probe(paths, part)["has_audio"]:
+            raise cut.CutError(f"roll a: у {f.name} нет звука, склейка по порядку невозможна")
+        parts.append(part)
+    first = probe.probe(paths, parts[0])
+    w, h = first["width"], first["height"]
+    chain, tail = [], []
+    for i in range(len(parts)):
+        chain.append(
+            f"[{i}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,"
+            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={ingest.TARGET_FPS}[v{i}]"
+        )
+        chain.append(f"[{i}:a]aresample={audio.SAMPLE_RATE}[a{i}]")
+        tail.append(f"[v{i}][a{i}]")
+    graph = ";".join([*chain, "".join(tail) + f"concat=n={len(parts)}:v=1:a=1[v][a]"])
+    dest = work / "roll_a.mp4"
+    cmd = [*audio.ffmpeg_cmd(paths), "-y"]
+    for p in parts:
+        cmd += ["-i", str(p)]
+    cmd += ["-filter_complex", graph, "-map", "[v]", "-map", "[a]",
+            "-c:v", "libx264", "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p",
+            *audio.AAC_ARGS, "-movflags", "+faststart", str(dest)]  # fmt: skip
+    audio.run_ffmpeg(cmd, 3600, "roll a")
+    return dest
+
+
+def measure_samples(
+    paths: dict[str, Any], req: request.Request, work: Path, log: Log
+) -> list[dict[str, Any]]:
+    """Замер образцов-файлов в `work/samples/NN/`; сбой одного образца не останавливает прогон."""
+    out = []
+    for i, (name, take) in enumerate(req.samples, 1):
+        path = request.resolve_path(name, req.base)
+        folder = work / "samples" / f"{i:02d}"
+        item: dict[str, Any] = {"name": display_name(path.name), "take": display_name(take), "m": None, "json": None}
+        log(f"Замер образца {path.name}…")
+        try:
+            # язык не задаётся: образец замерен автоопределением, как профиль
+            m = measure.measure_video(paths, path, work_dir=folder, use_ocr=False)
+            folder.mkdir(parents=True, exist_ok=True)
+            item["json"] = folder / "m.json"
+            item["json"].write_text(json.dumps(m, ensure_ascii=False, indent=1) + "\n", "utf-8")
+            item["m"] = m
+        except errors.SAMPLE_ERRORS as exc:
+            item["error"] = display_name(exc, 300)
+        out.append(item)
+    return out
+
+
+def _fmt_param(p: profile.Param, value: Any, *, scaled: bool = False) -> str:
+    """`scaled` — значение уже в единицах вывода (профиль хранит проценты), иначе — доля из замера."""
+    if value is None:
+        return "—"
+    if isinstance(value, bool):
+        return "да" if value else "нет"
+    return profile.num(value if scaled else value * p.scale, p.digits) + p.unit
+
+
+def render_style(samples: list[dict[str, Any]], prof: dict[str, Any] | None) -> str:
+    lines = [
+        "# Стиль: ориентиры монтажа",
+        "",
+        ("Вдохновись, но не копируй: числа ниже — ориентир темпа, длины плана и хука, а не цель. "
+        "Содержание, слова и кадры образца в ролик не переносятся."),
+        "",
+    ]
+    ok = [s for s in samples if s["m"] is not None]
+    for s in ok:
+        lines += [f"## Образец {code_span(s['name'])}", ""]
+        if s["take"]:
+            lines += [f"Что взять: {s['take']}", ""]  # слова владельца из заявки; уже без переводов строк
+        lines += ["| параметр | значение |", "|---|---|"]
+        lines += [f"| {p.label} | {_fmt_param(p, p.get(s['m']))} |" for p in profile.PARAMS]
+        lines.append("")
+    for s in samples:
+        if s["m"] is None:
+            lines += [f"Образец {code_span(s['name'])} не замерен: {display_name(s.get('error', 'нет данных'), 300)}", ""]
+    if not ok:
+        if prof is None:
+            lines += ["Образцов нет, и профиль 123 рилсов не найден: ориентиров нет.", ""]
+        else:
+            lines += [
+                f"## Профиль {prof.get('measured', '?')} рилсов (образцов в заявке нет)",
+                "",
+                "| параметр | медиана | середина выборки (q1–q3) |",
+                "|---|---|---|",
+            ]
+            for p in profile.PARAMS:
+                st = (prof.get("params") or {}).get(p.key) or {}
+                if st.get("median") is None:
+                    continue
+                span = (
+                    f"{_fmt_param(p, st['q1'], scaled=True)} – {_fmt_param(p, st['q3'], scaled=True)}"
+                    if st.get("q1") is not None and st.get("q3") is not None
+                    else "—"
+                )
+                lines.append(f"| {p.label} | {_fmt_param(p, st['median'], scaled=True)} | {span} |")
+            lines.append("")
+    return "\n".join(lines)
+
+
+# --- правки между проходами ---------------------------------------------------------------------
+
+
+def _late_speech(report: dict[str, Any]) -> bool:
+    hook = {r["id"]: r for r in report["rows"]}.get("hook")
+    return bool(hook and hook["verdict"] == qa.FAIL and any("речь начинается" in d for d in hook["details"]))
+
+
+def mechanical_fix(
+    report: dict[str, Any],
+    sets: list[str],
+    cfg: dict[str, Any],
+    silence: dict[str, Any] | None = None,
+) -> tuple[list[str], str] | None:
+    """Единственная правка, которую харнес делает сам (D3): хук падает из-за поздней речи — порог
+    тишины `silence_db` поднимается на шаг, ведущая тишина режется глубже. Остальные FAIL правке
+    не поддаются: громкость и пик `assemble` уже нормализует с замером, текст он сам вписывает в
+    безопасную зону — повтор дал бы тот же файл, поэтому они идут в отчёт. `silence_db` — нижняя
+    граница порога тишины: на шумной записи порог определяется шумом и выше неё, поэтому шаг
+    отсчитывается от фактического порога прошлого прохода (`silence` из cutlist.json). Если новое
+    значение не поднимет фактический порог (потолок или предел «речь − запас»), правки нет: None."""
+    if not _late_speech(report):
+        return None
+    cfg = cut.apply_overrides(cfg, sets)[0]  # потолок — по порогам этого прохода (с `--set`), а не по cut.yaml
+    if silence and silence.get("bound") == "speech_gap":
+        return None  # порог уже упёрся в «речь − зазор»: подъём нижней границы его не сдвинет
+    pairs = [(k.strip(), v.strip()) for k, _, v in (s.partition("=") for s in sets)]  # как apply_overrides
+    now = float(str(dict(pairs).get("silence_db", cfg["silence_db"])).replace(",", "."))
+    actual = now
+    effective_cap = float("inf")
+    if silence and silence.get("threshold_db") is not None:
+        actual = max(now, float(silence["threshold_db"]))
+        if silence.get("speech_db") is not None:
+            effective_cap = float(silence["speech_db"]) - float(cfg["silence_speech_gap_db"])
+    new = min(actual + SILENCE_STEP_DB, SILENCE_MAX_DB)
+    if new <= actual or min(new, effective_cap) <= actual:
+        return None
+    kept = [f"{k}={v}" for k, v in pairs if k != "silence_db"]
+    return [*kept, f"silence_db={new:g}"], (
+        f"речь начинается поздно: порог тишины silence_db {now:g} → {new:g} дБ "
+        f"(фактический порог прошлого прохода {actual:g} дБ; срез ведущей тишины)"
+    )
+
+
+def _no_fix_reason(report: dict[str, Any], silence: dict[str, Any] | None) -> str:
+    if _late_speech(report) and silence and silence.get("bound") == "speech_gap" and silence.get("threshold_db") is not None:
+        return (
+            f"речь начинается поздно, но порог тишины {silence['threshold_db']:g} дБ уже упёрся в предел "
+            "«речь − silence_speech_gap_db»: подъём silence_db его не сдвинет, красные строки — владельцу"
+        )
+    if _late_speech(report):
+        actual = f"фактический порог {silence['threshold_db']:g} дБ, " if silence else ""
+        return (
+            f"речь начинается поздно, но порог тишины выше не поднять ({actual}потолок "
+            f"{SILENCE_MAX_DB:g} дБ или предел «речь − silence_speech_gap_db»): красные строки — владельцу"
+        )
+    return "механической правки для красных строк нет: они идут в отчёт"
+
+
+# --- отчёт ----------------------------------------------------------------------------------------
+
+
+def render_report(ctx: dict[str, Any]) -> str:
+    req: request.Request = ctx["req"]
+    rep = ctx["qa"]
+    passed = bool(rep and rep["passed"])
+    status = "PASS — экспорт разрешён" if passed else "не прошёл — экспорт заблокирован"
+    lines = [
+        f"# Отчёт: {display_name(req.title or ctx['folder'])} — v{ctx['version']}",
+        "",
+        f"Итог приёмки: **{status}**",
+        "",
+        "## Что сделано",
+        "",
+        f"- Запись (roll a): {', '.join(code_span(f.name) for f in req.roll_a)}; язык {req.language}",
+    ]
+    c = ctx.get("cut")
+    if c:
+        kinds: dict[str, int] = {}
+        for r in c["removals"]:
+            kinds[r["kind"]] = kinds.get(r["kind"], 0) + 1
+        by_kind = ", ".join(f"{k} {n}" for k, n in sorted(kinds.items())) or "нет"
+        words = (
+            f"слов {c['words_before']} → {c['words_after']}"
+            if c["full"]
+            else (f"слова не вырезались (только паузы; распознавание исходника {c['words_before']}, "
+                  f"распознавание rough.mp4 {c['words_after']} слов)")
+        )
+        lines += [
+            (f"- Нарезка: {words}, "
+            f"{c['duration_before']:.1f} → {c['duration_after']:.1f} с; вырезано: {by_kind} "
+            f"(полный список — `out/v{ctx['version']}/cut-report.md`)"),
+        ]
+        if not c["full"]:
+            lines.append(f"- Режим нарезки: только паузы (язык {c['language']}): запинки и дубли не режутся")
+    a = ctx.get("assemble")
+    if a:
+        loud = a["loudness"]
+        lines += [
+            (f"- Сборка: {a['width']}×{a['height']}, {a['fps']:g} кадров/с, {a['duration_s']:.1f} с; "
+            f"субтитры: {request.SUBTITLES_LABELS.get(a['subtitles_mode'], a['subtitles_mode'])}, "
+            f"слов {a['caption_words']}; "
+            f"титр: {code_span(a['hook'], 300) if a['hook'] else 'нет'}; "
+            f"музыка: {code_span(a['music']) if a['music'] else 'без музыки'}"),
+            f"- Громкость: {loud['lufs']} LUFS, пик {loud['true_peak']} dBTP",
+        ]
+    lines.append(f"- Ориентир по стилю: {ctx['style_source']} (`style.md`)")
+    if req.wishes:
+        lines.append(f"- Пожелания из заявки (агент учитывает вручную): {code_span(req.wishes, 500)}")
+    lines += ["", "Проходы:", ""]
+    for h in ctx["history"]:
+        sets = ", ".join(h["sets"]) or "пороги по умолчанию"
+        if h.get("error"):
+            result = f"ошибка: {display_name(h['error'], 300)}"
+        else:
+            result = "PASS" if h["passed"] else f"FAIL ({', '.join(h['failed'])})"
+        lines.append(f"{h['n']}. {sets} — {result}")
+        if h.get("fix"):
+            lines.append(f"   - правка перед следующим проходом: {h['fix']}")
+    if ctx.get("stopped"):
+        lines.append(f"- Остановка: {ctx['stopped']}")
+    lines += ["", "## Приёмка (`qa`)", ""]
+    if rep is None:
+        error = ctx["history"][-1].get("error")
+        lines.append("Приёмка не проведена: " + (display_name(error, 300) if error else "нет данных"))
+    else:
+        rows = sorted(rep["rows"], key=lambda r: r["verdict"] != qa.FAIL)  # красные сверху
+        lines += [
+            f"Образец: {code_span(rep['reference']) if rep['reference'] else 'не задан'}",
+            "",
+            *qa.table_lines(rows),
+        ]
+        for r in rows:
+            if r["verdict"] == qa.FAIL and r["details"]:
+                lines += ["", f"- {r['param']} — FAIL"] + [f"  - {display_name(d, 400)}" for d in r["details"]]
+        if rep["notes"]:
+            lines += ["", "Заметки приёмки:"] + [f"- {display_name(n, 300)}" for n in rep["notes"]]
+    lines += [
+        "",
+        "## Что не проверено",
+        "",
+        "- Интонация и подача: харнес не слышит выразительность голоса.",
+        ("- Смысл: не вырезан ли нужный дубль или пауза для эффекта — только по списку вырезов "
+        + (f"(`out/v{ctx['version']}/cut-report.md`)." if ctx.get("cut") else "(список вырезов не получен: см. проходы).")),
+        "- Вкус: стиль субтитров и титра, кадр, музыка — смотреть глазами по `draft.mp4` и листам кадров.",
+        ("- Справочные строки (темп, число планов, медиана плана, длительность против образца) "
+        "экспорт не блокируют."),
+    ]
+    verified = c["full"] if c else ctx["verified"]  # режим решил `cut`; при ошибке до него — по заявке
+    if not verified:
+        lines.append(
+            f"- Язык {req.language}: субтитры не проверены (только паузы; сверка с речью справочная)."
+        )
+    lines += [
+        "",
+        ("Дальше: покажите владельцу `draft.mp4` и этот отчёт и остановитесь. Экспорт — "
+        "`harness reel export`, только по слову владельца."),
+        "",
+    ]
+    return "\n".join(lines)
+
+
+# --- run ------------------------------------------------------------------------------------------
+
+
+def _cached_words(cut_dir: Path) -> dict[str, Any] | None:
+    path = cut_dir / "work" / "source.words.json"
+    try:
+        return transcribe.read_words(path)
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def run_reel(
+    paths: dict[str, Any], folder: Path, *, max_iterations: int = MAX_ITERATIONS,
+    sets: list[str] | None = None,
+    log: Log = _noop,
+) -> dict[str, Any]:
+    """Весь `reel run`. Возвращает {"code": 0|1|2, "lines": [...], "version": N | None}."""
+    folder = folder.expanduser().resolve()
+    req_path = folder / "request.md"
+    if not req_path.is_file():
+        folder.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(TEMPLATE, req_path)
+        return {
+            "code": 2,
+            "version": None,
+            "lines": [
+                f"Заявки не было: создана {req_path} из шаблона. Заполните её и запустите снова.",
+                "Поля:",
+                *field_lines(),
+            ],
+        }
+    try:
+        req = request.load(req_path)
+    except request.RequestError as exc:
+        return {"code": 2, "version": None, "lines": [f"Заявка не разобрана: {exc}"]}
+    found = problems(req)
+    if found:
+        return {
+            "code": 2,
+            "version": None,
+            "lines": [f"В заявке {req_path} есть проблемы:", *[f"- {p}" for p in found], "Поля:", *field_lines()],
+        }
+
+    sets = list(sets or [])  # `--set` владельца; механические правки добавляются к ним
+    cfg = config.load_cut()
+    try:
+        cfg = cut.apply_overrides(cfg, sets)[0]  # до замеров и до номера версии: плохой --set версию не тратит
+    except cut.CutError as exc:
+        return {"code": 2, "version": None, "lines": [f"Плохой --set: {exc}"]}
+    out_root = folder / "out"
+    work = folder / "work"
+    work.mkdir(exist_ok=True)
+
+    # образцы и стиль
+    samples = measure_samples(paths, req, work, log)
+    prof = None
+    if PROFILE.is_file():
+        try:
+            prof = json.loads(PROFILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            prof = None
+    ok_samples = [s for s in samples if s["m"] is not None]
+    if ok_samples:
+        ref: Path | None = ok_samples[0]["json"]
+        style_source = f"образец {code_span(ok_samples[0]['name'])}"
+    elif prof is not None:
+        ref, style_source = PROFILE, "профиль 123 рилсов"
+    else:
+        ref, style_source = None, "нет (образцов и профиля нет)"
+    style_text = render_style(samples, prof)
+
+    # папка версии появляется только перед первым проходом: сбой раньше не оставит пустую vN,
+    # которая заслонила бы PASS-версию для экспорта
+    version = next_version(out_root)
+    out_dir = out_root / f"v{version}"
+    out_dir.mkdir(parents=True)
+    draft = out_dir / "draft.mp4"
+    (out_dir / "style.md").write_text(style_text, encoding="utf-8")
+
+    ctx: dict[str, Any] = {
+        "req": req, "folder": folder.name, "version": version, "history": [], "qa": None,
+        "cut": None, "assemble": None, "style_source": style_source, "stopped": "",
+        "verified": req.language in cfg["full_languages"],  # до нарезки; после неё — `cut["full"]`
+    }  # fmt: skip
+    words_doc = None
+    tmp_root = work / "assemble-tmp"
+    tmp_root.mkdir(exist_ok=True)
+    try:
+        source = join_roll_a(paths, req.roll_a, work / "roll-a")
+        cut_dir = work / "cut"
+        # запись приводится один раз на все проходы; слова Whisper кэшируются по отпечатку Roll A
+        # (путь, размер, mtime), а не `source.mp4`, который `ingest` пересоздаёт, — повторный `run` их берёт
+        log("Приведение записи…")
+        ingested = ingest.ingest(paths, source, cut_dir / "source.mp4")
+        identity = {**transcribe.fingerprint_all(req.roll_a), "language": req.language}  # смена языка — заново
+        for n in range(1, max_iterations + 1):
+            entry: dict[str, Any] = {"n": n, "sets": list(sets)}
+            ctx["history"].append(entry)
+            log(f"Проход {n}: нарезка…")
+            ctx["cut"] = cut.run_cut(
+                paths, source, cut_dir, req=req, sets=list(sets), words_doc=words_doc,
+                ingested=ingested, identity=identity,
+            )
+            words_doc = words_doc or _cached_words(cut_dir)
+            log(f"Проход {n}: сборка…")
+            ctx["assemble"] = assemble.run_assemble(
+                paths, cut_dir, draft, req=req, work_root=tmp_root
+            )
+            log(f"Проход {n}: приёмка…")
+            report = qa.run_qa(
+                paths,
+                draft,
+                work_dir=work / f"qa-v{version}",
+                ref=ref,
+                request_path=req_path,
+                subs_path=out_dir / "captions.json",
+            )
+            qa.write_report(paths, draft, report, out_dir)
+            ctx["qa"] = report
+            entry.update(passed=report["passed"], failed=report["failed"])
+            if report["passed"]:
+                break
+            silence = (ctx["cut"] or {}).get("silence")
+            fix = mechanical_fix(report, sets, cfg, silence)
+            if n == max_iterations:
+                ctx["stopped"] = f"потолок {max_iterations} прохода: красные строки — владельцу"
+            elif fix is None:
+                ctx["stopped"] = _no_fix_reason(report, silence)
+            else:
+                entry["fix"] = fix[1]
+                sets = fix[0]
+                continue
+            break
+    except errors.PIPELINE_ERRORS as exc:
+        if not ctx["history"]:
+            ctx["history"].append({"n": 1, "sets": sets})
+        ctx["history"][-1]["error"] = str(exc)
+        # приёмка и данные последнего прохода не получены: числа прошлого прохода не показываются
+        ctx["qa"] = ctx["cut"] = ctx["assemble"] = None
+        ctx["stopped"] = (
+            f"ошибка инструмента на проходе {ctx['history'][-1]['n']}: сведения о нарезке и сборке "
+            "не показаны, они были бы от прошлого прохода"
+        )
+
+    shutil.rmtree(tmp_root, ignore_errors=True)
+    for name in ("cut-report.md", "cutlist.json"):  # список вырезов версии: следующий `run` перепишет work/cut
+        if ctx["cut"] is not None and (work / "cut" / name).is_file():
+            shutil.copyfile(work / "cut" / name, out_dir / name)
+    (out_dir / "report.md").write_text(render_report(ctx), encoding="utf-8")
+    rep = ctx["qa"]
+    passed = bool(rep and rep["passed"] and draft.is_file())
+    (out_dir / "status.json").write_text(
+        json.dumps(
+            {
+                "version": version,
+                "passed": passed,
+                "failed": rep["failed"] if rep else ["qa"],
+                "iterations": len(ctx["history"]),
+                "overrides": sets,  # повторяйте их явно, если запускаете `run` ещё раз
+                "draft_sha256": sha256(draft) if draft.is_file() else None,
+                "qa_sha256": sha256(out_dir / "qa.json") if (out_dir / "qa.json").is_file() else None,
+            },
+            ensure_ascii=False,
+            indent=1,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    lines = [
+        f"Версия v{version}: {'PASS' if passed else 'FAIL'}, проходов {len(ctx['history'])}.",
+        f"Черновик: {draft}" if draft.is_file() else "Черновика нет: см. отчёт.",
+        f"Отчёт: {out_dir / 'report.md'}",
+    ]
+    if not passed and rep:
+        lines += [
+            f"FAIL: {r['param']} — {display_name('; '.join(r['details']), 400)}"
+            for r in rep["rows"] if r["verdict"] == qa.FAIL
+        ]
+    elif not passed:
+        lines.append(f"Ошибка: {display_name(ctx['history'][-1].get('error', '?'), 300)}")
+    lines.append("Остановка: покажите черновик и отчёт владельцу; экспорт — только по его слову.")
+    return {"code": 0 if passed else 1, "lines": lines, "version": version}
+
+
+# --- export ---------------------------------------------------------------------------------------
+
+
+def run_export(paths: dict[str, Any], folder: Path) -> dict[str, Any]:
+    """`draft.mp4` последней версии → `final.mp4` рядом, только при PASS её приёмки (D1, D5)."""
+    folder = folder.expanduser().resolve()
+    latest = latest_version(folder / "out")
+    if latest is None or not (latest / "draft.mp4").is_file():
+        return {"code": 1, "lines": ["Отказ: нет черновика, сначала `harness reel run`."]}
+    try:
+        report = json.loads((latest / "qa.json").read_text(encoding="utf-8"))
+        status = json.loads((latest / "status.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"code": 1, "lines": [f"Отказ: у {latest.name} нет приёмки (qa.json, status.json)."]}
+    if not isinstance(report, dict) or not isinstance(status, dict):
+        return {"code": 1, "lines": [f"Отказ: qa.json или status.json {latest.name} не объект JSON."]}
+    rows = report.get("rows")
+    if not isinstance(rows, list) or not rows or not all(isinstance(r, dict) for r in rows):
+        return {"code": 1, "lines": [f"Отказ: в qa.json {latest.name} нет строк приёмки."]}
+    fails = [r for r in rows if r.get("verdict") == qa.FAIL]
+    # `passed` из файлов — только заявка: решает пересчёт по строкам приёмки
+    if fails or not (report.get("passed") and status.get("passed")):
+        return {
+            "code": 1,
+            "lines": [
+                f"Отказ: приёмка {latest.name} не пройдена, экспорт заблокирован.",
+                *[f"FAIL: {r.get('param')} — {display_name('; '.join(map(str, r.get('details', []))), 400)}" for r in fails],
+            ],
+        }
+    if status.get("version") != int(latest.name[1:]):
+        return {
+            "code": 1,
+            "lines": [f"Отказ: status.json относится к версии {status.get('version')}, а не к {latest.name}."],
+        }
+    if status.get("qa_sha256") != sha256(latest / "qa.json"):
+        return {
+            "code": 1,
+            "lines": [f"Отказ: qa.json изменён после приёмки {latest.name}: запустите `reel run`."],
+        }
+    # копия с уникальным именем (O_EXCL) и хеш по самой копии: между проверкой и записью `final.mp4`
+    # подменить `draft.mp4` нельзя
+    fd, tmp_name = tempfile.mkstemp(dir=latest, prefix="final-", suffix=".mp4.part")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as dst, (latest / "draft.mp4").open("rb") as src:
+            shutil.copyfileobj(src, dst)
+        if status.get("draft_sha256") != sha256(tmp):
+            return {
+                "code": 1,
+                "lines": [f"Отказ: draft.mp4 изменён после приёмки {latest.name}: запустите `reel run`."],
+            }
+        umask = os.umask(0)
+        os.umask(umask)
+        os.chmod(tmp, 0o666 & ~umask)  # mkstemp даёт 0600; final.mp4 — обычные права, как у draft.mp4
+        os.replace(tmp, latest / "final.mp4")
+    finally:
+        tmp.unlink(missing_ok=True)
+    info = probe.probe(paths, latest / "final.mp4")
+    return {
+        "code": 0,
+        "lines": [
+            f"Готово: {latest / 'final.mp4'} ({info['width']}×{info['height']}, {info['fps']:g} кадров/с)"
+        ],
+    }

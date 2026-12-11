@@ -1,0 +1,130 @@
+{
+  "fps": 30,
+  "width": 1080,
+  "height": 1920,
+  "talk_raw": {
+    "file": "talk_raw.mp4",
+    "voice": "Milena",
+    "duration_s": 10.5,
+    "pauses": [
+      {
+        "name": "pause1",
+        "start": 2.5667,
+        "end": 3.7667,
+        "duration": 1.2
+      },
+      {
+        "name": "pause2",
+        "start": 7.6333,
+        "end": 8.8333,
+        "duration": 1.2
+      }
+    ],
+    "filler": {
+      "start": 3.7667,
+      "end": 4.2667,
+      "text": "э-э"
+    },
+    "takes": {
+      "phrase": "Это очень важная короткая фраза",
+      "words": 5,
+      "first_aborted": {
+        "start": 4.2667,
+        "end": 5.2667,
+        "text": "Это очень важная короткая фраза"
+      },
+      "second_full": {
+        "start": 5.5667,
+        "end": 7.6333,
+        "text": "Это очень важная короткая фраза"
+      }
+    },
+    "segments": {
+      "lead": {
+        "start": 0.0,
+        "end": 0.3,
+        "text": ""
+      },
+      "intro": {
+        "start": 0.3,
+        "end": 2.5667,
+        "text": "Привет друзья сегодня покажу монтаж"
+      },
+      "pause1": {
+        "start": 2.5667,
+        "end": 3.7667,
+        "text": ""
+      },
+      "filler": {
+        "start": 3.7667,
+        "end": 4.2667,
+        "text": "э-э"
+      },
+      "take1": {
+        "start": 4.2667,
+        "end": 5.2667,
+        "text": "Это очень важная короткая фраза"
+      },
+      "gap": {
+        "start": 5.2667,
+        "end": 5.5667,
+        "text": ""
+      },
+      "take2": {
+        "start": 5.5667,
+        "end": 7.6333,
+        "text": "Это очень важная короткая фраза"
+      },
+      "pause2": {
+        "start": 7.6333,
+        "end": 8.8333,
+        "text": ""
+      },
+      "outro": {
+        "start": 8.8333,
+        "end": 10.2,
+        "text": "Спасибо за внимание"
+      },
+      "tail": {
+        "start": 10.2,
+        "end": 10.5,
+        "text": ""
+      }
+    },
+    "silencedetect": {
+      "noise_db": -40,
+      "min_duration_s": 1.0
+    }
+  },
+  "reel_ref": {
+    "file": "reel_ref.mp4",
+    "duration_s": 6.5,
+    "plans": [
+      {
+        "name": "red",
+        "color": "0xE02020",
+        "start": 0.0,
+        "end": 2.0
+      },
+      {
+        "name": "green",
+        "color": "0x20C040",
+        "start": 2.0,
+        "end": 5.0
+      },
+      {
+        "name": "blue",
+        "color": "0x2040E0",
+        "start": 5.0,
+        "end": 6.5
+      }
+    ],
+    "cuts": [
+      2.0,
+      5.0
+    ],
+    "tone_hz": 440,
+    "loudness_lufs": -14.0,
+    "loudness_tolerance_lu": 0.5
+  }
+}
