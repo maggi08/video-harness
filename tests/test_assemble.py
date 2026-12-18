@@ -617,7 +617,8 @@ def test_long_draft_without_subtitles_has_dense_ocr_frames_and_hook_passes(cut_d
     )
     assert res["duration_s"] > 18
     qa_work = tmp_path / "qa-work"
-    transcribe.claim_work_dir(work / "reel.mp4", qa_work, transcribe.Sidecars())
+    identity = transcribe.work_identity(PATHS, work / "reel.mp4")
+    transcribe.claim_work_dir(work / "reel.mp4", qa_work, transcribe.Sidecars(), identity=identity)
     (qa_work / "reel.words.json").write_text(  # слова засеяны: Whisper не нужен
         json.dumps(_doc(WHISPER_WORDS, "ru")), encoding="utf-8"
     )

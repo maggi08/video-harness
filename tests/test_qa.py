@@ -122,7 +122,8 @@ class Case:
         self.work = tmp_path / "work"
         words = kw.get("words", words_doc(HEARD))
         frames = kw.get("frames", frames_doc())
-        transcribe.claim_work_dir(self.video, self.work, transcribe.Sidecars())
+        identity = transcribe.work_identity(PATHS, self.video)  # та же метка, что поставит qa
+        transcribe.claim_work_dir(self.video, self.work, transcribe.Sidecars(), identity=identity)
         if words is not None:
             (self.work / "reel.words.json").write_text(json.dumps(words), encoding="utf-8")
         if frames is not None:

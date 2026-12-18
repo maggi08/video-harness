@@ -119,7 +119,8 @@ def claim_work_dir(
                     old.unlink(missing_ok=True)
             sc.notes.append(
                 f"в рабочей папке {work_dir} лежало другое видео с именем {video.name} "
-                "(или распознавание на другом языке): его слова и текст не использованы, посчитано заново"
+                "(или распознавание на другом языке либо другой версией TranscribeTool): "
+                "его слова и текст не использованы, посчитано заново"
             )
         work_dir.mkdir(parents=True, exist_ok=True)
         marker.write_text(json.dumps(fp), encoding="utf-8")
@@ -155,7 +156,58 @@ def stage_video(video: Path, work_dir: Path) -> Path:
     return target
 
 
+def tool_commit(paths: dict[str, Any]) -> str | None:
+    """Коммит, на котором стоит папка TranscribeTool (`+dirty` при правках в отслеживаемых файлах); None — не git."""
+    tdir = str(paths["transcribe_dir"])
+    try:
+        head = subprocess.run(
+            ["git", "-C", tdir, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=30, check=False
+        )
+        if head.returncode != 0:
+            return None
+        dirty = subprocess.run(
+            ["git", "-C", tdir, "status", "--porcelain", "--untracked-files=no"],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    commit = head.stdout.strip()
+    return commit + ("+dirty" if dirty.stdout.strip() else "")
+
+
+def pin_problem(paths: dict[str, Any]) -> str | None:
+    """Почему папка TranscribeTool не на закреплённом коммите `transcribe_ref`; None — всё на месте.
+
+    Харнес берёт TranscribeTool из отдельной папки на одном коммите, а не из рабочей копии разработки:
+    смена ветки там молча меняла бы расшифровку роликов.
+    """
+    ref = str(paths.get("transcribe_ref") or "")
+    tdir = paths["transcribe_dir"]
+    if len(ref) < 7:
+        return "в config/paths.yaml нет transcribe_ref (коммит TranscribeTool, не короче 7 знаков)"
+    commit = tool_commit(paths)
+    if commit is None:
+        return f"{tdir} — не git-папка TranscribeTool"
+    if commit.endswith("+dirty"):
+        return f"в {tdir} есть незакоммиченные правки"
+    if not commit.startswith(ref):
+        return f"{tdir} стоит на {commit[:12]}, а transcribe_ref — {ref[:12]}"
+    return None
+
+
+def work_identity(
+    paths: dict[str, Any], video: Path, identity: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Метка рабочей папки: отпечаток записи (`identity` или `video`) и коммит TranscribeTool.
+
+    Коммит — часть метки: после обновления TranscribeTool слова и кадры считаются заново.
+    """
+    return {**(identity or fingerprint(video)), "transcribe": tool_commit(paths)}
+
+
 def _run(paths: dict[str, Any], script: str, args: list[str], cwd: Path, timeout: int) -> str:
+    if problem := pin_problem(paths):
+        raise TranscribeError(f"TranscribeTool не на закреплённом коммите: {problem}")
     cmd = [paths["transcribe_python"], "-I", str(Path(paths["transcribe_dir"]) / script), *args]
     # TranscribeTool и mlx_whisper зовут ffmpeg по PATH: подсовываем ffmpeg из paths.yaml (D12).
     env = audio.ffmpeg_env(paths)
@@ -194,7 +246,8 @@ def prepare(
     с меткой этого видео (смена ролика с тем же именем даёт пересчёт; так работает `qa`).
     `frames_args` — ключи frames.py (например, плотная выборка `--interval 1`); готовый
     `.frames.json` в рабочей папке берётся, только если он снят с теми же ключами.
-    `identity` — отпечаток исходной записи для метки папки (см. `claim_work_dir`).
+    `identity` — отпечаток исходной записи для метки папки (см. `claim_work_dir`); к нему
+    добавляется коммит TranscribeTool.
     Ошибка TranscribeTool не роняет замер: поле остаётся None, причина — в `notes`.
     """
     work_dir = work_dir.expanduser().resolve()  # TranscribeTool идёт с cwd=work_dir
@@ -204,7 +257,8 @@ def prepare(
     )
     need_frames = want_frames and (not use_beside or beside(video, ".frames.json") is None)
     if need_words or need_frames:
-        claim_work_dir(video, work_dir, sc, allow_video_dir=use_beside, identity=identity)
+        ident = work_identity(paths, video, identity)
+        claim_work_dir(video, work_dir, sc, allow_video_dir=use_beside, identity=ident)
     if want_words:
         if use_beside:
             sc.words, sc.srt = beside(video, ".words.json"), beside(video, ".srt")

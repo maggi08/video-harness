@@ -10,8 +10,14 @@ python_skill: /opt/homebrew/bin/python3.13
 ffmpeg_skill:
   path: ~/.claude/skills/ffmpeg-skill
   version: 4.39.0
-# TranscribeTool вызывается через его venv, с -I.
-transcribe_dir: /Users/magzhan/programming/TranscribeTool
-transcribe_python: /Users/magzhan/programming/TranscribeTool/.venv/bin/python
+# TranscribeTool вызывается через его venv, с -I. Папка — отдельный worktree TranscribeTool на одном
+# коммите, не рабочая копия разработки: смена ветки там не меняет расшифровку роликов. Создать:
+#   git -C ~/programming/TranscribeTool worktree add --detach ~/.local/share/video-harness/TranscribeTool <transcribe_ref>
+#   cd ~/.local/share/video-harness/TranscribeTool && uv venv --python 3.13 .venv && uv pip install --python .venv/bin/python -r requirements.txt
+# Обновить: git -C ~/.local/share/video-harness/TranscribeTool checkout --detach <коммит> и новый transcribe_ref ниже.
+# Коммит входит в метку рабочей папки: после обновления слова и кадры считаются заново.
+transcribe_dir: ~/.local/share/video-harness/TranscribeTool
+transcribe_python: ~/.local/share/video-harness/TranscribeTool/.venv/bin/python
+transcribe_ref: 3cac3c8753eadb9cf0b0d3be555555357b3c4764
 # Remotion-проект (путь от корня репозитория).
 remotion_dir: remotion

@@ -8,7 +8,7 @@
 - `ffmpeg-full`: `brew install ffmpeg-full`. Он keg-only, харнес берёт его по путям из `config/paths.yaml` (`/opt/homebrew/opt/ffmpeg-full/bin/`); системный ffmpeg не используется.
 - `uv` (Python-зависимости ставит он) и Python 3.13 по пути из `config/paths.yaml`.
 - Node и npm: для Remotion (сборка рилса).
-- TranscribeTool с его venv: `~/programming/TranscribeTool/.venv` (пути — в `config/paths.yaml`).
+- TranscribeTool с его venv: отдельный worktree на закреплённом коммите, `~/.local/share/video-harness/TranscribeTool` (пути, коммит `transcribe_ref` и команды создания и обновления — в `config/paths.yaml`).
 - ffmpeg-skill 4.39.0: `npx ffmpeg-skill@4.39.0 --claude`.
 
 Чего не хватает, показывает `harness doctor`; код выхода не 0, если что-то красное.

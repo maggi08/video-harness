@@ -73,6 +73,9 @@ def fake_transcribe(monkeypatch, *, shifts=None, zone_ok=True):
         return sc
 
     monkeypatch.setattr(transcribe, "prepare", prepare)
+    # закреплённая папка TranscribeTool на машине тестам не нужна: Whisper не запускается
+    monkeypatch.setattr(transcribe, "pin_problem", lambda paths: None)
+    monkeypatch.setattr(transcribe, "tool_commit", lambda paths: "0123456789abcdef")
 
 
 def _run(folder: Path) -> dict:
@@ -159,6 +162,9 @@ def test_ac_7_2_run_gives_draft_sheet_and_three_section_report_without_final(pas
     sections = [ln for ln in report.splitlines() if ln.startswith("## ")]
     assert sections == ["## Что сделано", "## Приёмка (`qa`)", "## Что не проверено"]
     assert "PASS — экспорт разрешён" in report and "интонация" in report.lower()
+    assert "TranscribeTool `0123456789ab`" in report
+    status = json.loads((v1 / "status.json").read_text(encoding="utf-8"))
+    assert status["transcribe_commit"] == "0123456789abcdef"
     assert "Профиль 123 рилсов" in (v1 / "style.md").read_text(encoding="utf-8")
     assert "Вдохновись, но не копируй" in (v1 / "style.md").read_text(encoding="utf-8")
 
@@ -448,6 +454,16 @@ def test_bad_set_exits_two_before_any_version_or_measuring(tmp_path, capsys, mon
     assert res["code"] == 2 and "--set" in res["lines"][0] and res["version"] is None
     assert not (folder / "out").exists()
     assert cli.main(["reel", "run", "--dir", str(folder), "--set", "silence_db=громко"]) == 2
+    assert not (folder / "out").exists()
+
+
+def test_unpinned_transcribe_tool_exits_one_before_any_version_or_measuring(tmp_path, monkeypatch):
+    folder, _ = _studio(tmp_path)
+    monkeypatch.setattr(reel, "measure_samples", lambda *a, **k: pytest.fail("замер до проверки TranscribeTool"))
+    monkeypatch.setattr(transcribe, "pin_problem", lambda paths: "в /x есть незакоммиченные правки")
+    res = reel.run_reel(PATHS, folder)
+    assert res["code"] == 1 and res["version"] is None
+    assert "закреплённом коммите" in res["lines"][0] and "/x" in res["lines"][0]
     assert not (folder / "out").exists()
 
 
