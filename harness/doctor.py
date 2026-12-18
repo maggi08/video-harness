@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from harness import ffskill
+from harness import ffskill, transcribe
 
 INSTALL_FULL = "brew install ffmpeg-full"
 FFMPEG_FILTERS = (
@@ -52,6 +52,7 @@ REQUIRED_KEYS = (
     "ffmpeg_skill",
     "transcribe_python",
     "transcribe_dir",
+    "transcribe_ref",
 )
 # Модули, без которых в venv TranscribeTool не работают расшифровка (mlx_whisper) и кадры с OCR
 # (numpy, objc, Vision, Foundation: frames.py на macOS); список — из его requirements.txt и импортов.
@@ -197,6 +198,18 @@ def _check_transcribe(paths: dict[str, Any]) -> list[Check]:
             "поправить transcribe_dir в config/paths.yaml",
         )
     ]
+    problem = transcribe.pin_problem(paths)
+    checks.append(
+        Check("версия TranscribeTool", "OK", f"коммит {str(paths['transcribe_ref'])[:12]}")
+        if problem is None
+        else Check(
+            "версия TranscribeTool",
+            "FAIL",
+            problem,
+            f"git -C {tdir} checkout --detach {paths['transcribe_ref']} (папка — отдельный worktree "
+            "TranscribeTool, не рабочая копия разработки)",
+        )
+    )
     if not tpy.is_file():
         checks.append(
             Check("venv TranscribeTool", "FAIL", f"нет {tpy}", "создать venv в TranscribeTool")

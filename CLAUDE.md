@@ -35,6 +35,6 @@
 
 - Скрипты ffmpeg-skill запускать только через `python_skill` из `config/paths.yaml` (Python 3.13): `SKILL.md` скилла велит звать голый `python3`, а системный — 3.9, часть путей на нём падает. Вызывать через `harness/ffskill.py`.
 - Все вызовы ffmpeg/ffprobe (замеры, сборка, фикстуры, тесты) — через `ffmpeg`/`ffprobe` из `config/paths.yaml` (ffmpeg-full, D12); системный ffmpeg харнес не вызывает. TranscribeTool получает папку этого ffmpeg первой в `PATH` (`transcribe._run`). `ffmpeg-full` ставит владелец сам: `brew install ffmpeg-full`.
-- TranscribeTool вызывается через его venv с `-I`, код не копируется.
+- TranscribeTool вызывается через его venv с `-I`, код не копируется. Папка — отдельный worktree TranscribeTool на коммите `transcribe_ref` из `config/paths.yaml` (`~/.local/share/video-harness/TranscribeTool`), не рабочая копия разработки: на другом коммите или с правками `reel run` и расшифровка отказывают, `doctor` — FAIL. Коммит входит в метку рабочей папки и пишется в `report.md` и `status.json`.
 - Python, читающий скачанное или чужие файлы, — с `-I`.
 - Удалять файлы — `trash`, не `rm`.

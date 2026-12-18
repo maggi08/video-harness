@@ -307,6 +307,7 @@ def render_report(ctx: dict[str, Any]) -> str:
         "## Что сделано",
         "",
         f"- Запись (roll a): {', '.join(code_span(f.name) for f in req.roll_a)}; язык {req.language}",
+        f"- Расшифровка: TranscribeTool {code_span(str(ctx.get('transcribe') or '?')[:12])}",
     ]
     c = ctx.get("cut")
     if c:
@@ -443,6 +444,13 @@ def run_reel(
         cfg = cut.apply_overrides(cfg, sets)[0]  # до замеров и до номера версии: плохой --set версию не тратит
     except cut.CutError as exc:
         return {"code": 2, "version": None, "lines": [f"Плохой --set: {exc}"]}
+    if problem := transcribe.pin_problem(paths):  # до замеров и до номера версии, как плохой --set
+        return {
+            "code": 1,
+            "version": None,
+            "lines": [f"TranscribeTool не на закреплённом коммите: {problem}", "Подробнее: harness doctor"],
+        }
+    tool_commit = transcribe.tool_commit(paths)
     out_root = folder / "out"
     work = folder / "work"
     work.mkdir(exist_ok=True)
@@ -477,6 +485,7 @@ def run_reel(
         "req": req, "folder": folder.name, "version": version, "history": [], "qa": None,
         "cut": None, "assemble": None, "style_source": style_source, "stopped": "",
         "verified": req.language in cfg["full_languages"],  # до нарезки; после неё — `cut["full"]`
+        "transcribe": tool_commit,
     }  # fmt: skip
     words_doc = None
     tmp_root = work / "assemble-tmp"
@@ -553,6 +562,7 @@ def run_reel(
                 "failed": rep["failed"] if rep else ["qa"],
                 "iterations": len(ctx["history"]),
                 "overrides": sets,  # повторяйте их явно, если запускаете `run` ещё раз
+                "transcribe_commit": tool_commit,
                 "draft_sha256": sha256(draft) if draft.is_file() else None,
                 "qa_sha256": sha256(out_dir / "qa.json") if (out_dir / "qa.json").is_file() else None,
             },

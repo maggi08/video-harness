@@ -9,6 +9,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
+from tool_repo import commit_tool
 
 from harness import audio, batch, cli, config, measure, profile, transcribe
 
@@ -426,6 +427,7 @@ def _fake_transcribe_tool(tmp_path: Path) -> dict:
     return {
         "transcribe_python": sys.executable,
         "transcribe_dir": str(tool),
+        "transcribe_ref": commit_tool(tool),
         "ffmpeg": str(ffmpeg),
     }
 
@@ -447,6 +449,51 @@ def test_same_name_videos_do_not_share_work_dir_sidecars(tmp_path):
     assert transcribe.read_words(sc2.words)["words"][0]["w"] == "второе, длиннее"
     assert any("другое видео" in n for n in sc2.notes)
     assert transcribe.work_dir_name(first) != transcribe.work_dir_name(second)
+
+
+def _commit_change(tool: Path, body: str) -> str:
+    (tool / "transcribe.py").write_text(body, encoding="utf-8")
+    git = ["git", "-C", str(tool)]
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
+                    "commit", "-qm", "next"], check=True)  # fmt: skip
+    return subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def test_pin_problem_names_what_is_off(tmp_path):
+    paths = _fake_transcribe_tool(tmp_path)
+    tool = Path(paths["transcribe_dir"])
+    assert transcribe.pin_problem(paths) is None
+    assert "transcribe_ref" in transcribe.pin_problem({**paths, "transcribe_ref": ""})
+    assert "стоит на" in transcribe.pin_problem({**paths, "transcribe_ref": "0" * 40})
+    assert "не git" in transcribe.pin_problem({**paths, "transcribe_dir": str(tmp_path / "nogit")})
+    (tool / "transcribe.py").write_text("print('правка')\n", encoding="utf-8")
+    assert "незакоммиченные" in transcribe.pin_problem(paths)
+    assert transcribe.tool_commit(paths).endswith("+dirty")
+
+
+def test_unpinned_tool_is_not_run(tmp_path):
+    paths = {**_fake_transcribe_tool(tmp_path), "transcribe_ref": "0" * 40}
+    video = tmp_path / "a" / "clip.mp4"
+    video.parent.mkdir()
+    video.write_text("видео", encoding="utf-8")
+    sc = transcribe.prepare(paths, video, tmp_path / "w", want_frames=False, use_beside=False)
+    assert sc.words is None and any("закреплённом коммите" in n for n in sc.notes)
+
+
+def test_new_tool_commit_recounts_cached_words(tmp_path):
+    paths = _fake_transcribe_tool(tmp_path)
+    video = tmp_path / "a" / "clip.mp4"
+    video.parent.mkdir()
+    video.write_text("видео", encoding="utf-8")
+    work = tmp_path / "w"
+    sc1 = transcribe.prepare(paths, video, work, want_frames=False, use_beside=False)
+    assert transcribe.read_words(sc1.words)["words"][0]["w"] == "видео"
+    body = (Path(paths["transcribe_dir"]) / "transcribe.py").read_text(encoding="utf-8")
+    ref = _commit_change(Path(paths["transcribe_dir"]), body.replace("v.read_text()", "'новая версия'"))
+    sc2 = transcribe.prepare({**paths, "transcribe_ref": ref}, video, work, want_frames=False, use_beside=False)
+    assert transcribe.read_words(sc2.words)["words"][0]["w"] == "новая версия"
+    assert any("другой версией TranscribeTool" in n for n in sc2.notes)
 
 
 def test_transcribe_tool_sees_paths_yaml_ffmpeg_first_in_path(tmp_path):
@@ -488,9 +535,9 @@ def test_harness_work_dir_with_other_marker_is_replaced(tmp_path):
     sc = transcribe.prepare(paths, video, work, want_frames=False)
     assert any("другое видео" in n for n in sc.notes)
     assert transcribe.read_words(sc.words)["words"][0]["w"] == "новое"
-    assert json.loads((work / transcribe.MARKER).read_text(encoding="utf-8")) == (
-        transcribe.fingerprint(video)
-    )
+    assert json.loads((work / transcribe.MARKER).read_text(encoding="utf-8")) == {
+        **transcribe.fingerprint(video), "transcribe": paths["transcribe_ref"]
+    }
 
 
 def test_empty_work_dir_without_marker_gets_marker(tmp_path):
@@ -501,9 +548,9 @@ def test_empty_work_dir_without_marker_gets_marker(tmp_path):
     work = tmp_path / "w"
     sc = transcribe.prepare(paths, video, work, want_frames=False)
     assert sc.notes == [] and sc.words is not None
-    assert json.loads((work / transcribe.MARKER).read_text(encoding="utf-8")) == (
-        transcribe.fingerprint(video)
-    )
+    assert json.loads((work / transcribe.MARKER).read_text(encoding="utf-8")) == {
+        **transcribe.fingerprint(video), "transcribe": paths["transcribe_ref"]
+    }
 
 
 def test_loudness_separates_failure_from_silence(tmp_path):

@@ -107,6 +107,22 @@ def test_venv_without_modules_fails_with_hint(tmp_path):
     assert row.status == "FAIL" and "импорт не прошёл" in row.detail and "requirements" in row.hint
 
 
+def test_transcribe_tool_off_its_pinned_commit_fails_with_checkout_hint(tmp_path):
+    path = _paths_file(tmp_path, transcribe_ref="0" * 40)
+    checks = doctor.run_checks(config.load_paths(path))
+    row = next(c for c in checks if c.name == "версия TranscribeTool")
+    assert row.status == "FAIL" and "стоит на" in row.detail and "checkout --detach" in row.hint
+
+
+def test_transcribe_ref_is_a_required_key(tmp_path, capsys):
+    raw = yaml.safe_load((config.CONFIG_DIR / "paths.yaml").read_text(encoding="utf-8"))
+    del raw["transcribe_ref"]
+    path = tmp_path / "paths.yaml"
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    assert cli.main(["doctor", "--paths", str(path)]) == 1
+    assert "нет ключа transcribe_ref" in capsys.readouterr().out
+
+
 def test_real_transcribe_venv_imports_pass():
     checks = doctor.run_checks(config.load_paths())
     row = next(c for c in checks if c.name == "venv TranscribeTool")

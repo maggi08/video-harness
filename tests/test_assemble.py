@@ -226,7 +226,8 @@ def test_fit_text_wraps_shrinks_and_truncates_with_ellipsis():
 
 def test_long_caption_group_shrinks_inside_its_box():
     notes: list[str] = []
-    words = _w([(f"Многословнейшееслово{i}", i * 0.5, i * 0.5 + 0.4) for i in range(4)])
+    # одно слово шире строки: группой остаётся оно одно, кегль уменьшается
+    words = _w([("Многословнейшеесловобезпробелов" * 2, 0.0, 0.4)])
     groups = assemble.layout_groups(words, FPS, 200, 300.0, notes)
     assert all(g["fontSize"] >= assemble.MIN_SIZE for g in groups)
     assert notes and all("субтитры" in n for n in notes)
@@ -616,7 +617,8 @@ def test_long_draft_without_subtitles_has_dense_ocr_frames_and_hook_passes(cut_d
     )
     assert res["duration_s"] > 18
     qa_work = tmp_path / "qa-work"
-    transcribe.claim_work_dir(work / "reel.mp4", qa_work, transcribe.Sidecars())
+    identity = transcribe.work_identity(PATHS, work / "reel.mp4")
+    transcribe.claim_work_dir(work / "reel.mp4", qa_work, transcribe.Sidecars(), identity=identity)
     (qa_work / "reel.words.json").write_text(  # слова засеяны: Whisper не нужен
         json.dumps(_doc(WHISPER_WORDS, "ru")), encoding="utf-8"
     )
@@ -639,3 +641,57 @@ def test_qa_frames_of_a_thirty_second_draft_are_at_least_one_per_second(tmp_path
     times = [f["t"] for f in transcribe.read_frames(sc.frames)["frames"]]
     assert len(times) >= 29, times
     assert max(b - a for a, b in itertools.pairwise(times)) <= 1.5
+
+
+# --- подпись в одну строку: вторая строка поднимается на лицо ---
+
+def test_caption_groups_fit_one_line():
+    words = _w([(t, i * 0.4, i * 0.4 + 0.3) for i, t in enumerate(
+        ["келмейді", "ештеңе", "көргің", "де", "келмейді", "не", "істерін", "білмей"])])
+    groups = assemble.layout_groups(words, FPS, 400)
+    for g in groups:
+        text = " ".join(w["text"] for w in g["words"])
+        assert assemble.count_lines(text, g["fontSize"]) == 1 and len(g["words"]) <= assemble.MAX_WORDS
+    assert [w["text"] for g in groups for w in g["words"]] == [w["w"] for w in words]
+
+
+def test_short_words_still_go_four_to_a_group():
+    words = _w([(t, i * 0.3, i * 0.3 + 0.2) for i, t in enumerate(["а", "б", "в", "г", "д", "е", "ж", "з"])])
+    assert [len(g["words"]) for g in assemble.layout_groups(words, FPS, 400)] == [4, 4]
+
+
+# --- выравнивание громкости по окнам приёмки ---
+
+def test_level_gains_lift_only_windows_beyond_two_lu_and_leave_non_speech():
+    gains = assemble.level_gains([-14.0, -15.5, -18.4, -25.0, None], -14.2)
+    assert gains == [0.0, 0.0, 4.2, 0.0, 0.0]          # 1.3 LU — в допуске, 10.8 LU — не речь
+
+
+def test_gain_curve_ramps_across_the_window_edge():
+    curve = assemble.gain_curve([(0.0, 5.0), (5.0, 10.0), (10.0, 12.7)], [0.0, 0.0, 4.2])
+    assert curve == "pow(10,(0+4.2*clip((t-10)/0.3+0.5,0,1))/20)"
+    assert assemble.gain_curve([(0.0, 5.0)], [0.0]) == "pow(10,(0)/20)"
+
+
+def test_level_speech_raises_a_quiet_ending_to_the_rest(tmp_path):
+    ff = PATHS["ffmpeg"]
+    src = tmp_path / "src.mp4"
+    tone = "sine=f=440:d={d}"
+    graph = (f"{tone.format(d=10)},volume=0.5[a];{tone.format(d=3)},volume=0.2[b];[a][b]concat=n=2:v=0:a=1[out]")
+    subprocess.run([ff, "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=64x64:d=13:r=30",
+                    "-filter_complex", graph, "-map", "0:v", "-map", "[out]", "-c:v", "libx264",
+                    "-c:a", "aac", "-shortest", str(src)], check=True)
+    out, notes = assemble.level_speech(PATHS, src, tmp_path)
+    assert out != src and len(notes) == 1 and notes[0].startswith("окно 10.00–13.0")
+    whole = audio.loudness(PATHS, out)["lufs"]
+    tail = audio.loudness(PATHS, out, 10.4, 2.4)["lufs"]
+    assert abs(tail - whole) < 2.0
+
+
+def test_level_speech_leaves_an_even_file_alone(tmp_path):
+    ff = PATHS["ffmpeg"]
+    src = tmp_path / "even.mp4"
+    subprocess.run([ff, "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=64x64:d=12:r=30",
+                    "-f", "lavfi", "-i", "sine=f=440:d=12", "-c:v", "libx264", "-c:a", "aac",
+                    "-shortest", str(src)], check=True)
+    assert assemble.level_speech(PATHS, src, tmp_path) == (src, [])

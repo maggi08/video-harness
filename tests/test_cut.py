@@ -17,6 +17,7 @@ import itertools
 
 import silencedetect_ref
 from test_measure import WHISPER_WORDS
+from tool_repo import commit_tool
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 OUT = FIXTURES / "out"
@@ -607,6 +608,7 @@ def test_prepare_with_relative_work_dir_passes_existing_video_path(tmp_path, mon
     paths = {
         "transcribe_python": sys.executable,
         "transcribe_dir": str(tool),
+        "transcribe_ref": commit_tool(tool),
         "ffmpeg": str(tmp_path / "bin" / "ffmpeg"),
     }
     video = tmp_path / "clip.mp4"
