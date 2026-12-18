@@ -45,6 +45,12 @@ DUCK_DB = 15.0  # D1
 MUSIC_BASE_DB = -12.0  # громкость музыки вне речи до общей нормализации
 TP_MARGIN_DB = 0.5  # запас цели пика под допуск: AAC после нормализации поднимает межвыборочные пики
 MAX_LOUDNESS_PASSES = 2
+# Выравнивание речи по окнам приёмки (`level_speech`): окно, отошедшее от интегральной больше чем
+# на LEVEL_FROM_LU (допуск приёмки 3 LU), подтягивается к ней; отход больше LEVEL_MAX_DB — не речь
+# (дыхание, шум), такое окно не трогается. Между окнами усиление меняется плавно, за LEVEL_RAMP_S.
+LEVEL_FROM_LU = 2.0
+LEVEL_MAX_DB = 8.0
+LEVEL_RAMP_S = 0.3
 COMPOSITION = "TalkingHead"
 RENDER_TIMEOUT_S = 900
 
@@ -244,13 +250,8 @@ def layout_groups(
         segments[-1].append(w)
     chunks: list[tuple[list[dict[str, Any]], bool]] = []  # (слова, за группой пауза или конец)
     for seg in segments:
-        k = math.ceil(len(seg) / MAX_WORDS)
-        base, extra = divmod(len(seg), k)
-        pos = 0
-        for g in range(k):
-            size = base + (1 if g < extra else 0)
-            chunks.append((seg[pos : pos + size], g == k - 1))
-            pos += size
+        parts = one_line_chunks(seg)
+        chunks += [(part, g == len(parts) - 1) for g, part in enumerate(parts)]
     groups: list[dict[str, Any]] = []
     prev_end = 0
     for idx, (chunk, last_of_segment) in enumerate(chunks):
@@ -286,6 +287,25 @@ def layout_groups(
         )
         prev_end = end
     return groups
+
+
+def one_line_chunks(seg: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Фраза, поделённая поровну на наименьшее число групп по 1–`MAX_WORDS` слов, каждая из
+    которых умещается в одну строку кеглем `CAPTION_SIZE`.
+
+    Подпись растёт вверх от нижней границы зоны (`caption_bottom_px`), поэтому вторая строка
+    поднимается на лицо говорящего; в одну строку подпись стоит под подбородком. Слово шире строки
+    остаётся группой из одного слова, его вписывает `fit_text`."""
+    for k in range(math.ceil(len(seg) / MAX_WORDS), len(seg) + 1):
+        base, extra = divmod(len(seg), k)
+        parts, pos = [], 0
+        for g in range(k):
+            size = base + (1 if g < extra else 0)
+            parts.append(seg[pos : pos + size])
+            pos += size
+        if all(len(p) == 1 or count_lines(" ".join(w["w"] for w in p), CAPTION_SIZE) == 1 for p in parts):
+            return parts
+    return [[w] for w in seg]
 
 
 def auto_hook(words: list[dict[str, Any]]) -> str | None:
@@ -470,6 +490,47 @@ def normalize(
         raise AssembleError("громкость: loudness.py не создал файл")
 
 
+def level_gains(levels: list[float | None], integrated: float | None) -> list[float]:
+    """Усиление окна, дБ: к интегральной, если окно отошло от неё больше чем на `LEVEL_FROM_LU`
+    и не больше чем на `LEVEL_MAX_DB`; иначе 0 (и для окна без замера)."""
+    gains = []
+    for level in levels:
+        diff = 0.0 if level is None or integrated is None else integrated - level
+        gains.append(round(diff, 2) if LEVEL_FROM_LU < abs(diff) <= LEVEL_MAX_DB else 0.0)
+    return gains
+
+
+def gain_curve(spans: list[tuple[float, float]], gains: list[float]) -> str:
+    """Выражение ffmpeg `volume` (eval=frame): усиление каждого окна, переход на стыке окон —
+    линейно в дБ за `LEVEL_RAMP_S` с центром на стыке."""
+    terms = [f"{gains[0]:g}"]
+    for (start, _end), prev, gain in zip(spans[1:], gains, gains[1:]):
+        if gain != prev:
+            terms.append(f"{gain - prev:+g}*clip((t-{start:g})/{LEVEL_RAMP_S:g}+0.5,0,1)")
+    return f"pow(10,({''.join(terms)})/20)"
+
+
+def level_speech(paths: dict[str, Any], src: Path, work: Path) -> tuple[Path, list[str]]:
+    """Ровняет громкость по 5-секундным окнам приёмки (`audio.windows`, `qa` считает отход от
+    интегральной по ним же): говорящий, сказавший концовку тише, иначе проваливает приёмку,
+    а общая нормализация меняет всё одинаково и отход не убирает. Возвращает (файл, строки для
+    отчёта): без окон с отходом — `src` и пустой список, файл не пересобирается."""
+    whole = audio.loudness(paths, src)
+    spans = audio.windows(probe.probe(paths, src)["duration_s"])
+    gains = level_gains(audio.segment_loudness(paths, src, spans), whole["lufs"])
+    if not any(gains):
+        return src, []
+    dest = work / "leveled.mkv"
+    curve = gain_curve(spans, gains)
+    cmd = [*audio.ffmpeg_cmd(paths), "-i", str(src), "-map", "0:v", "-map", "0:a", "-c:v", "copy",
+           "-af", f"volume=volume='{curve}':eval=frame", "-c:a", "pcm_s24le", str(dest)]
+    try:
+        audio.run_ffmpeg(cmd, 900, "выравнивание громкости")
+    except audio.FfmpegError as exc:
+        raise AssembleError(str(exc)) from exc
+    return dest, [f"окно {a:.2f}–{b:.2f} с: {g:+.1f} дБ" for (a, b), g in zip(spans, gains) if g]
+
+
 def normalize_measured(
     paths: dict[str, Any], src: Path, dest: Path, loudness_tol: dict[str, Any]
 ) -> tuple[int, dict[str, Any]]:
@@ -516,6 +577,7 @@ def render_report(res: dict[str, Any]) -> str:
             f"проходов нормализации {res['loudness_passes']}"
         ),
     ]
+    lines += [f"- Выравнивание громкости: {n}" for n in res.get("leveled") or []]
     lines += [f"- Вписывание текста: {n}" for n in res["notes"]]
     if not res["verified"]:
         lines.append(
@@ -598,8 +660,10 @@ def run_assemble(
         }
         rendered = work / "render.mp4"
         render(paths, props, public, rendered, work)
+        leveled: list[str] = []
         if probe.probe(paths, rendered)["has_audio"]:
-            passes, _ = normalize_measured(paths, rendered, reel, tolerances["loudness"])
+            source, leveled = level_speech(paths, rendered, work)
+            passes, _ = normalize_measured(paths, source, reel, tolerances["loudness"])
         else:
             passes = 0
             shutil.copyfile(rendered, reel)
@@ -648,6 +712,7 @@ def run_assemble(
         "verified": verified,
         "notes": notes,
         "loudness_passes": passes,
+        "leveled": leveled,
         "target_lufs": float(tolerances["loudness"]["target_lufs"]),
         "peak_max": float(tolerances["loudness"]["true_peak_max_dbtp"]),
         "loudness": {"lufs": loud["lufs"], "true_peak": loud["true_peak"]},
