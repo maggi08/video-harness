@@ -3,7 +3,7 @@
 Допуски читаются только из `config/tolerances.yaml` (AC-4.6): ни параметра функции, ни флага
 CLI, ни переменной окружения, которые их меняют. Вердикты:
 PASS/FAIL — блокирующие строки (формат, громкость, громкость по кускам речи, хук, субтитры,
-безопасная зона, лицо не закрыто, длительность из заявки); «справочно» — темп, число планов, медиана плана и
+безопасная зона, лицо не закрыто, в «динамике» статика, длительность из заявки); «справочно» — темп, число планов, медиана плана и
 длительность против образца; «не проверено» — сверка субтитров с речью для языка вне
 `config/cut.yaml: full_languages`. Код выхода ≠ 0 только при FAIL.
 
@@ -25,7 +25,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from harness import audio, config, ffskill, measure, placement, probe, request, transcribe, vision
+from harness import (
+    audio,
+    config,
+    ffskill,
+    measure,
+    motion,
+    placement,
+    probe,
+    request,
+    timeline,
+    transcribe,
+    vision,
+)
 from harness.profile import num
 from harness.text import code_span, display_name
 
@@ -683,6 +695,83 @@ def check_face(
     return face_row(frames, fps, own, shown, tolerances)
 
 
+# --- статика («динамика») -------------------------------------------------------------------
+
+
+def static_row(
+    paths: dict[str, Any],
+    video: Path,
+    m: dict[str, Any],
+    work_dir: Path,
+    mode: str,
+    tolerances: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Самый длинный отрезок без смены картинки. Строка есть только в «динамике» — по заявке или по
+    `timeline.json` рядом с роликом. Смены берутся из таймлайна, засчитываются только видимые."""
+    path = video.parent / timeline.FILE_NAME
+    doc, problem = None, f"нет {timeline.FILE_NAME} рядом с роликом: смены проверить не по чему"
+    if path.is_file():
+        try:
+            doc, problem = timeline.load(path), ""
+        except timeline.TimelineError as exc:
+            problem = str(exc)
+    if mode != request.MODE_DYNAMIC and (doc is None or doc["mode"] != request.MODE_DYNAMIC):
+        return []
+    limits = {
+        key: _tol(tolerances, "dynamics", key)
+        for key in (
+            "max_static_s",
+            "max_scale",
+            "min_scale_step",
+            "match_max",
+            "match_ratio",
+            "cut_diff",
+            "cut_ratio",
+        )
+    }
+    param = "статика"
+    tol_text = f"смена картинки не реже раза в {fmt(limits['max_static_s'], 1)} с"
+    fps = m["fps"] or _tol(tolerances, "format", "fps")
+    if doc is None:
+        return [_unmeasured("static", param, tol_text, problem)]
+    total = doc["durationFrames"]
+    if abs(total - m["duration_s"] * fps) > vision.TAIL_FRAMES:
+        return [_unmeasured("static", param, tol_text, "таймлайн от другого ролика: длина не сходится")]
+    try:
+        work_dir.mkdir(parents=True, exist_ok=True)
+        events = motion.confirm(paths, video, doc, work_dir, limits)
+    except (motion.MotionError, OSError) as exc:
+        return [_unmeasured("static", param, tol_text, str(exc))]
+    start, end = motion.longest_still(events, total)
+    longest = (end - start) / fps
+    details = []
+    if longest > limits["max_static_s"] + 1e-9:
+        details.append(f"{span(start / fps, end / fps)}: {fmt(longest, 1)} с без смены картинки")
+    unseen = [e for e in events if not e["seen"]]
+    details += _truncated(
+        unseen, lambda e: f"с {fmt(e['frame'] / fps, 2)} с: {e['kind']} из таймлайна в ролике не видна"
+    )
+    big = [z for z in doc["layers"]["zooms"] if z["scale"] > limits["max_scale"] + 1e-9]
+    details += [
+        f"с {fmt(z['startFrame'] / fps, 2)} с: масштаб {fmt(z['scale'], 2)} выше {fmt(limits['max_scale'], 2)}"
+        for z in big[:MAX_LISTED]
+    ]
+    failed = bool(big) or longest > limits["max_static_s"] + 1e-9
+    return [
+        _row(
+            "static",
+            param,
+            f"дольше всего {fmt(longest, 1)} с ({span(start / fps, end / fps)}), "
+            f"видно смен {sum(e['seen'] for e in events)} из {len(events)}",
+            "—",
+            tol_text,
+            FAIL if failed else PASS,
+            details=details,
+            data={"longest_s": round(longest, 3), "events": events},
+        )
+    ]
+
+
 # --- субтитры ------------------------------------------------------------------------------
 
 Token = tuple[str, float, float, str]  # (слово в нижнем регистре, начало, конец, как написано)
@@ -1140,6 +1229,7 @@ def run_qa(
     own = read_own_text(subs_path, hook_window_s)
     rows += zone_rows(frames, why_no_frames, tolerances, own)
     rows.append(check_face(paths, video, m, work_dir, own, read_shown(subs_path), tolerances))
+    rows += static_row(paths, video, m, work_dir, req.mode, tolerances)
     rows += request_duration_row(m, req, tolerances)
     rows += reference_rows(m, reference, tolerances)
     failed = [r["id"] for r in rows if r["verdict"] == FAIL]

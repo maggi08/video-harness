@@ -34,10 +34,22 @@ export type Music = {
   gain: [number, number][];
 };
 
+/** План крупности: с `startFrame` картинка увеличена в `scale` раз вокруг точки (x, y) кадра. */
+export type Shot = {
+  startFrame: number;
+  scale: number;
+  x: number;
+  y: number;
+  /** Кадры плавного наезда от прошлого плана; 0 — скачок (склейка). */
+  rampFrames: number;
+};
+
 export type TalkingHeadProps = {
   videoSrc: string;
   durationInFrames: number;
   groups: CaptionGroup[];
   hook: Hook | null;
   music: Music | null;
+  /** Только в режиме «динамика». */
+  zooms?: Shot[];
 };

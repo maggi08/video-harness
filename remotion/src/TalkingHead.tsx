@@ -3,12 +3,12 @@ import {
   AbsoluteFill,
   Audio,
   interpolate,
-  OffthreadVideo,
   Sequence,
   staticFile,
   useCurrentFrame,
   useVideoConfig,
 } from "remotion";
+import { BaseVideo } from "./BaseVideo";
 import type {
   CaptionGroup,
   Hook,
@@ -128,13 +128,11 @@ export const TalkingHead: React.FC<TalkingHeadProps> = ({
   groups,
   hook,
   music,
+  zooms,
 }) => {
   return (
     <AbsoluteFill style={{ backgroundColor: "#000" }}>
-      <OffthreadVideo
-        src={staticFile(videoSrc)}
-        style={{ width: "100%", height: "100%", objectFit: "cover" }}
-      />
+      <BaseVideo src={videoSrc} zooms={zooms} />
       {music ? <MusicTrack music={music} /> : null}
       <Captions groups={groups} />
       {hook ? (

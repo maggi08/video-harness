@@ -3,23 +3,25 @@
 
 Источник истины — кадры (`fps` в заголовке); секунды рядом — справочно. Базовая картинка Remotion —
 `base` (`rough.mp4`); `clips` описывают, из каких кусков `source.mp4` она склеена. Ключевые кадры
-музыки дробные: спад и подъём длятся 4,5 кадра. Слои `zooms`, `inserts`, `cards`, `sounds` есть в
-схеме и пока пустые.
+музыки дробные: спад и подъём длятся 4,5 кадра. Слой `zooms` — планы крупности режима
+«динамика» (`zoom.py`), в «голове» пуст. Слои `inserts`, `cards`, `sounds` есть в схеме и пока пустые.
 """
 
 from __future__ import annotations
 
+import itertools
 import json
 from pathlib import Path
 from typing import Any
 
-from harness import cut
+from harness import cut, request
 
 VERSION = 1
-MODE_HEAD = "голова"
 FILE_NAME = "timeline.json"
 PUBLIC_VIDEO = "video.mp4"  # имя базовой картинки в public-папке рендера
-EMPTY_LAYERS = ("zooms", "inserts", "cards", "sounds")
+EMPTY_LAYERS = ("inserts", "cards", "sounds")
+ZOOM = "крупность"  # виды событий смены картинки (`events`)
+CUT = "склейка"
 
 _NUM = (int, float)
 _FIELDS: dict[str, Any] = {
@@ -39,6 +41,7 @@ _GROUP = {"startFrame": int, "endFrame": int, "fontSize": int, "bottomPx": _NUM,
 _WORD = {"text": str, "startFrame": int}
 _TITLE = {"text": str, "startFrame": int, "endFrame": int, "fontSize": int, "topPx": _NUM}
 _MUSIC = {"file": str, "keyframes": list}
+_SHOT = {"startFrame": int, "endFrame": int, "scale": _NUM, "x": _NUM, "y": _NUM, "rampFrames": int}
 _KEYFRAME = {"frame": _NUM, "gain": _NUM}
 
 
@@ -76,9 +79,10 @@ def build(
     groups: list[dict[str, Any]],
     hook: dict[str, Any] | None,
     music: tuple[Path, list[list[float]]] | None,
-    mode: str = MODE_HEAD,
+    mode: str = request.MODE_HEAD,
     face: dict[str, Any] | None = None,
     places: list[dict[str, Any]] | None = None,
+    zooms: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Документ таймлайна. `groups` и `hook` — раскладка `assemble` в кадрах, `music` — файл и
     ключевые кадры `[секунды, множитель]`. `crop` — окно, вырезанное из `base` перед рендером (запись не
@@ -130,9 +134,30 @@ def build(
             "subtitles": [timed(g, g["startFrame"]) for g in groups],
             "title": timed(hook, 0) if hook else None,
             "music": soundtrack,
+            "zooms": [timed(z, z["startFrame"]) for z in zooms or []],
             **{name: [] for name in EMPTY_LAYERS},
         },
     }
+
+
+def events(doc: dict[str, Any], min_step: float) -> list[dict[str, Any]]:
+    """Смены картинки, которые обещает таймлайн: {"frame", "kind", "ramp"} по порядку. Смена
+    крупности — там, где масштаб отличается от прошлого плана не меньше чем на `min_step`; склейка —
+    начало клипа. Смена субтитров событием не считается. Приёмка подтверждает каждое картинкой
+    (`motion.py`); вставки и плашки добавятся сюда же."""
+    total = doc["durationFrames"]
+    shots = doc["layers"]["zooms"]
+    out = [
+        {"frame": b["startFrame"], "kind": ZOOM, "ramp": b["rampFrames"]}
+        for a, b in itertools.pairwise(shots)
+        if abs(b["scale"] - a["scale"]) >= min_step - 1e-9 and 0 < b["startFrame"] < total
+    ]
+    out += [
+        {"frame": c["startFrame"], "kind": CUT, "ramp": 0}
+        for c in doc["clips"]
+        if 0 < c["startFrame"] < total
+    ]
+    return sorted(out, key=lambda e: (e["frame"], e["kind"]))
 
 
 def _check(obj: Any, spec: dict[str, Any], where: str) -> None:
@@ -159,7 +184,9 @@ def validate(doc: Any) -> dict[str, Any]:
     for n, clip in enumerate(doc["clips"]):
         _check(clip, _CLIP, f"clips[{n}]")
     layers = doc["layers"]
-    _check(layers, {"subtitles": list, **dict.fromkeys(EMPTY_LAYERS, list)}, "layers")
+    _check(layers, {"subtitles": list, **dict.fromkeys(("zooms", *EMPTY_LAYERS), list)}, "layers")
+    for n, shot in enumerate(layers["zooms"]):
+        _check(shot, _SHOT, f"layers.zooms[{n}]")
     for name in ("title", "music"):  # null — слоя в ролике нет, но само поле обязательно
         if name not in layers:
             raise TimelineError(f"timeline.json: нет обязательного поля «layers.{name}»")
@@ -201,7 +228,10 @@ def props(doc: dict[str, Any]) -> dict[str, Any]:
         }
         for g in layers["subtitles"]
     ]
+    zooms = [{k: z[k] for k in _SHOT if k != "endFrame"} for z in layers["zooms"]]
     return {
+        # без наездов поля нет: props «головы» прежние
+        **({"zooms": zooms} if zooms else {}),
         "videoSrc": PUBLIC_VIDEO,
         "durationInFrames": doc["durationFrames"],
         "groups": groups,

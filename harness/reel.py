@@ -48,6 +48,7 @@ SILENCE_MAX_DB = -25.0
 VERSION_RE = re.compile(r"^v(\d+)$")
 FIELDS = (
     ("название", False, "как называется ролик"),
+    ("режим", False, "голова (пусто — она же) или динамика"),
     ("язык", True, "язык речи: ru, en, kk…"),
     ("длительность", False, "секунды или м:сс; если задана, блокирует приёмку"),
     ("roll a", True, "файлы записи через `;`"),
@@ -76,7 +77,7 @@ def field_lines() -> list[str]:
 
 def problems(req: request.Request) -> list[str]:
     """Что не так с заявкой: пустые обязательные поля, файлы, которых нет, ссылки вместо файлов."""
-    out = []
+    out = request.choice_problems(req)
     if not req.language:
         out.append("пусто обязательное поле «язык»")
     if not req.roll_a:
@@ -306,6 +307,7 @@ def render_report(ctx: dict[str, Any]) -> str:
         "",
         "## Что сделано",
         "",
+        f"- Режим: {req.mode}",
         f"- Запись (roll a): {', '.join(code_span(f.name) for f in req.roll_a)}; язык {req.language}",
         f"- Расшифровка: TranscribeTool {code_span(str(ctx.get('transcribe') or '?')[:12])}",
     ]
@@ -339,6 +341,7 @@ def render_report(ctx: dict[str, Any]) -> str:
             f"музыка: {code_span(a['music']) if a['music'] else 'без музыки'}"),
             f"- Громкость: {loud['lufs']} LUFS, пик {loud['true_peak']} dBTP",
         ]
+        lines += [f"- {display_name(n, 600)}" for n in a.get("mode_notes") or []]
         lines += [f"- Вписывание текста: {display_name(n, 300)}" for n in a.get("notes") or []]
         lines += [f"- Место субтитров: {display_name(n, 300)}" for n in a.get("place_notes") or []]
         if a.get("hook_note"):

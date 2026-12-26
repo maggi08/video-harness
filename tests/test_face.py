@@ -361,9 +361,9 @@ def test_ac_2_9_hidden_captions_stay_in_captions_json_words(tmp_path, monkeypatc
     assert "пока висит титр" in res["report_text"]
 
 
-def _reel_report(res: dict) -> str:
+def _reel_report(res: dict, req: request.Request | None = None) -> str:
     ctx = {
-        "req": request.Request(language="ru"), "folder": "ролик", "version": 1,
+        "req": req or request.Request(language="ru"), "folder": "ролик", "version": 1,
         "history": [{"n": 1, "sets": [], "passed": True}], "qa": None, "cut": None,
         "assemble": res, "style_source": "нет", "stopped": "", "verified": True,
     }  # fmt: skip
@@ -396,7 +396,11 @@ needs_render = pytest.mark.skipif(
 @needs_media
 @needs_vision
 @needs_render
-@pytest.mark.parametrize("title", ["Привет друзья, сегодня покажу монтаж", TITLE])
+@pytest.mark.parametrize(
+    "title",
+    # вторая фраза без `textWrap: "balance"` оставляет «сам» на отдельной строке
+    ["Привет друзья, сегодня покажу монтаж", "как я монтирую ролики сам", TITLE],
+)
 def test_the_rendered_title_has_two_lines_and_no_lonely_word(tmp_path, monkeypatch, title):
     real = assemble.render
     res = _assemble(tmp_path, monkeypatch, _seen((0, None)), f"язык: ru\nхук: {title}\n", render=real)

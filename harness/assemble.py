@@ -29,6 +29,7 @@ from harness import (
     timeline,
     transcribe,
     vision,
+    zoom,
 )
 from harness.text import code_span
 
@@ -38,8 +39,8 @@ HOOK_MAX_WORDS = 5  # авто-хук: дольше за 3 с не прочит�
 HOOK_SAMPLE_STEP = 3  # пока висит титр, лицо замеряется чаще: между замерами он не заезжает на голову
 FRAME_W = placement.FRAME_W
 FRAME_H = placement.FRAME_H
-SIDE_PX = 80  # поля текста слева и справа (как в `TalkingHead.tsx`)
-TEXT_WIDTH_PX = FRAME_W - 2 * SIDE_PX
+TEXT_WIDTH_PX = placement.TEXT_WIDTH_PX
+count_lines = placement.count_lines
 LINE_HEIGHT = placement.LINE_HEIGHT
 CAPTION_SIZE = 84
 HOOK_SIZE = 76
@@ -173,40 +174,6 @@ def caption_words(
     return apply_names(words, req.names, similarity)
 
 
-_WIDE = set("WMЖШЩЮЫФmwшщжюыфм@%")
-
-
-def _char_em(ch: str) -> float:
-    """Ширина знака жирного шрифта в em — с запасом, чтобы строка не вылезла из поля."""
-    if ch == " ":
-        return 0.3
-    if ch.isupper():
-        return 0.98 if ch in _WIDE else 0.76
-    if ch.isalpha():
-        return 0.88 if ch in _WIDE else 0.62
-    if ch.isdigit():
-        return 0.62
-    return 0.36
-
-
-def count_lines(text: str, size: float, width: float = TEXT_WIDTH_PX) -> int:
-    """Число строк текста при переносе по словам; слово шире строки рвётся (`overflow-wrap`)."""
-    lines, cur = 1, 0.0
-    space = _char_em(" ") * size
-    for word in text.split():
-        w = sum(_char_em(c) for c in word) * size
-        if w > width:
-            extra = math.ceil(w / width) - 1
-            lines += extra + (1 if cur else 0)
-            cur = w - extra * width
-        elif cur and cur + space + w > width:
-            lines += 1
-            cur = w
-        else:
-            cur += (space if cur else 0.0) + w
-    return lines
-
-
 def caption_bottom_px(size: float, zone_bottom: float) -> float:
     """Отступ нижнего края блока подписи от низа кадра, px: рамка OCR с хвостами букв — внутри зоны."""
     gap = (DESCENT_EM + OCR_PAD_EM) * size + SHADOW_PX + GAP_SAFETY_PX
@@ -238,6 +205,15 @@ def fit_text(text: str, base: int, max_height: float) -> tuple[int, str, str | N
     return size, "…", f"обрезано до «…», кегль {size} px"
 
 
+def starts_phrase(prev: dict[str, Any] | None, word: dict[str, Any]) -> bool:
+    """Слово начинает фразу: до него конец предложения или пауза дольше `PAUSE_BREAK_S`."""
+    return (
+        prev is None
+        or word["start"] - prev["end"] > PAUSE_BREAK_S
+        or measure.ends_sentence(prev["w"])
+    )
+
+
 def layout_groups(
     words: list[dict[str, Any]],
     fps: int,
@@ -255,12 +231,7 @@ def layout_groups(
     """
     segments: list[list[dict[str, Any]]] = []
     for w in words:
-        prev = segments[-1][-1] if segments else None
-        if (
-            prev is None
-            or w["start"] - prev["end"] > PAUSE_BREAK_S
-            or measure.ends_sentence(prev["w"])
-        ):
+        if starts_phrase(segments[-1][-1] if segments else None, w):
             segments.append([])
         segments[-1].append(w)
     chunks: list[tuple[list[dict[str, Any]], bool]] = []  # (слова, за группой пауза или конец)
@@ -538,6 +509,57 @@ def place_notes(
     return out
 
 
+# --- крупность («динамика») --------------------------------------------------------------------
+
+
+def zoom_points(
+    tolerances: dict[str, Any],
+    fps: int,
+    total: int,
+    segments: list[tuple[int, int]],
+    spoken: list[dict[str, Any]],
+) -> list[int]:
+    """Кадры смены крупности: по склейкам, фразам и словам."""
+    starts = [round(w["start"] * fps) for w in spoken]
+    phrases = [
+        round(w["start"] * fps) for prev, w in itertools.pairwise(spoken) if starts_phrase(prev, w)
+    ]
+    return zoom.change_points(
+        total, [a for a, _ in segments[1:]], starts, phrases,
+        round(zoom.MIN_GAP_S * fps), int(float(tolerances["dynamics"]["max_static_s"]) * fps),
+    )  # fmt: skip
+
+
+def plan_zooms(
+    tolerances: dict[str, Any],
+    fps: int,
+    total: int,
+    segments: list[tuple[int, int]],
+    spoken: list[dict[str, Any]],
+    faces: list[dict[str, Any]],
+    places: list[placement.Place],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Планы крупности ролика и строки отчёта о них."""
+    limits = tolerances["dynamics"]
+    cuts = [a for a, _ in segments[1:]]
+    points = zoom_points(tolerances, fps, total, segments, spoken)
+    shots, stuck = zoom.plan(
+        total, points, cuts, faces, places, float(tolerances["face"]["headroom"]),
+        float(limits["max_scale"]), float(limits["min_scale_step"]),
+    )  # fmt: skip
+    changes = [f"{b['startFrame'] / fps:.2f} с → {b['scale']:g}" for a, b in itertools.pairwise(shots)
+               if a["scale"] != b["scale"]]  # fmt: skip
+    notes = [f"Крупность: смен {len(changes)}: {', '.join(changes) or 'нет'}"]
+    if not any(f["face"] for f in faces):
+        notes.append("Крупность: лица не видно, наезд к середине верхней части кадра")
+    if stuck:
+        notes.append(
+            f"Крупность: не сменилась на {', '.join(f'{n / fps:.2f}' for n in stuck)} с — лицо слишком "
+            "крупно, наезд вывел бы его из кадра"
+        )
+    return shots, notes
+
+
 # --- музыка ------------------------------------------------------------------------------------
 
 
@@ -788,6 +810,7 @@ def render_report(res: dict[str, Any]) -> str:
     lines = [
         "# Отчёт сборки",
         "",
+        f"- Режим: {res['mode']}",
         (
             f"- Ролик: {res['reel']}, {res['width']}×{res['height']}, {res['fps']:g} кадров/с, "
             f"{res['duration_s']:.2f} с (нарезка {res['rough_duration_s']:.2f} с)"
@@ -803,6 +826,7 @@ def render_report(res: dict[str, Any]) -> str:
             f"проходов нормализации {res['loudness_passes']}"
         ),
     ]
+    lines += [f"- {n}" for n in res.get("mode_notes") or []]
     lines += [f"- Выравнивание громкости: {n}" for n in res.get("leveled") or []]
     lines += [f"- Вписывание текста: {n}" for n in res["notes"]]
     lines += [f"- Место субтитров: {n}" for n in res["place_notes"]]
@@ -857,6 +881,8 @@ def run_assemble(
 ) -> dict[str, Any]:
     """Весь `assemble`. `cut_dir` — папка `harness cut`; `out` — путь `reel.mp4` (по умолчанию в ней)."""
     req = req or request.Request()
+    if found := request.choice_problems(req):
+        raise AssembleError("; ".join(found))
     cut_dir = cut_dir.resolve()  # пути в `timeline.json` — полные
     rough = cut_dir / "rough.mp4"
     words_path = cut_dir / "words.cut.json"
@@ -920,7 +946,10 @@ def run_assemble(
             [n for a, b in segments for n in (a, b - 1)],
         )
         dense = range(0, hook["endFrame"] if hook else 0, HOOK_SAMPLE_STEP)
-        numbers = sorted({*usual, *dense})
+        edges: list[int] = []
+        if req.mode == request.MODE_DYNAMIC:
+            edges = zoom.edge_numbers(zoom_points(tolerances, fps, total, segments, spoken), total)
+        numbers = sorted({*usual, *dense, *edges})
         faces, status, reason = [], "ok", None
         try:
             faces = vision.video_frames(paths, video, numbers, work)
@@ -929,16 +958,35 @@ def run_assemble(
         if status == "ok" and not any(f["face"] for f in faces):
             status = "none"
         headroom, forehead = float(face["headroom"]), float(face["forehead"])
-        if hook:
-            window = [f for f in faces if f["frame"] < hook["endFrame"]]
-            hair = [a for f in window for a in placement.closed_areas(f, headroom)]
-            brow = [a for f in window for a in placement.closed_areas(f, forehead)]
-            sampled = [a for f in window if f["frame"] in usual for a in placement.closed_areas(f, forehead)]
-            if hair and (note := shrink_hook(hook, zone["top"], hair, brow, sampled)):
-                notes.append(f"титр: {note}")
-        shown, places, hidden = place_captions(
-            groups, hook, faces, segments, zone, headroom, forehead
-        )
+
+        def lay_out(seen: list[dict[str, Any]]) -> tuple[Any, ...]:
+            """Титр и субтитры мимо лиц `seen`: (титр, заметки о нём, группы, места, скрытое)."""
+            title, fit = dict(hook) if hook else None, []
+            if title:
+                window = [f for f in seen if f["frame"] < title["endFrame"]]
+                hair = [a for f in window for a in placement.closed_areas(f, headroom)]
+                brow = [a for f in window for a in placement.closed_areas(f, forehead)]
+                sampled = [
+                    a for f in window if f["frame"] in usual for a in placement.closed_areas(f, forehead)
+                ]
+                if hair and (note := shrink_hook(title, zone["top"], hair, brow, sampled)):
+                    fit.append(f"титр: {note}")
+            return title, fit, *place_captions(
+                groups, title, seen, segments, zone, headroom, forehead
+            )
+
+        shots, mode_notes, seen = [], [], faces
+        if req.mode == request.MODE_DYNAMIC and status == "failed":
+            # лицо не искали: наезд вслепую мог бы вывести его из кадра
+            mode_notes = [f"Крупность: наездов нет, потому что Vision не ответил: {reason}"]
+        elif req.mode == request.MODE_DYNAMIC:
+            # раскладка без наездов говорит, где субтитры: от этого зависит опорная точка (D8а)
+            shots, mode_notes = plan_zooms(
+                tolerances, fps, total, segments, spoken, faces, lay_out(faces)[3]
+            )
+            seen = zoom.zoomed_faces(faces, shots)
+        hook, fit, shown, places, hidden = lay_out(seen)
+        notes += fit
         # 2. таймлайн
         in_clips = sum(b - a for _, a, b in clips)
         timeline_note = (
@@ -946,7 +994,7 @@ def run_assemble(
         )
         doc_timeline = timeline.build(
             fps=fps, width=FRAME_W, height=FRAME_H, total_frames=total, base=rough, crop=crop,
-            clips=clips, groups=shown, hook=hook, music=music,
+            clips=clips, groups=shown, hook=hook, music=music, mode=req.mode, zooms=shots,
             face={
                 "status": status, "reason": reason, "headroom": headroom, "forehead": forehead,
                 "frames": [
@@ -1018,6 +1066,8 @@ def run_assemble(
         "language": language,
         "verified": verified,
         "notes": notes,
+        "mode": req.mode,
+        "mode_notes": mode_notes,
         "loudness_passes": passes,
         "leveled": leveled,
         "target_lufs": float(tolerances["loudness"]["target_lufs"]),

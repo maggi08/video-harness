@@ -200,6 +200,8 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
         req = request.load(Path(args.request).expanduser()) if args.request else None
     except (request.RequestError, OSError) as exc:
         return _bad_input("assemble", exc)
+    if req and (found := request.choice_problems(req)):
+        return _bad_input("assemble", "; ".join(found))
     try:
         res = assemble.run_assemble(paths, cut_dir, out, req=req)
     except errors.PIPELINE_ERRORS as exc:
