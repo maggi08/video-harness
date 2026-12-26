@@ -339,6 +339,10 @@ def render_report(ctx: dict[str, Any]) -> str:
             f"музыка: {code_span(a['music']) if a['music'] else 'без музыки'}"),
             f"- Громкость: {loud['lufs']} LUFS, пик {loud['true_peak']} dBTP",
         ]
+        lines += [f"- Вписывание текста: {display_name(n, 300)}" for n in a.get("notes") or []]
+        lines += [f"- Место субтитров: {display_name(n, 300)}" for n in a.get("place_notes") or []]
+        if a.get("hook_note"):
+            lines.append(f"- Хук: {a['hook_note']}")
         if a.get("timeline_note"):
             lines.append(f"- Таймлайн: {a['timeline_note']}")
     lines.append(f"- Ориентир по стилю: {ctx['style_source']} (`style.md`)")
@@ -628,6 +632,16 @@ def run_export(paths: dict[str, Any], folder: Path) -> dict[str, Any]:
         return {
             "code": 1,
             "lines": [f"Отказ: qa.json изменён после приёмки {latest.name}: запустите `reel run`."],
+        }
+    if not any(r.get("id") == "face" for r in rows):
+        return {
+            "code": 1,
+            "lines": [
+                (
+                    f"Отказ: в приёмке {latest.name} нет проверки «лицо не закрыто» (принята старой версией): "
+                    "прогоните `harness reel run` заново."
+                )
+            ],
         }
     # копия с уникальным именем (O_EXCL) и хеш по самой копии: между проверкой и записью `final.mp4`
     # подменить `draft.mp4` нельзя

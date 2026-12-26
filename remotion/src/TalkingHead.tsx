@@ -93,6 +93,8 @@ const HookTitle: React.FC<{ hook: Hook }> = ({ hook }) => {
         top: hook.topPx,
         fontSize: hook.fontSize,
         lineHeight: HOOK_LINE,
+        // ровные строки без одинокого слова внизу; число строк то же, что при обычном переносе
+        textWrap: "balance",
         opacity,
       }}
     >

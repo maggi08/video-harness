@@ -17,20 +17,34 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from harness import audio, config, ffskill, measure, probe, qa, request, timeline, transcribe
+from harness import (
+    audio,
+    config,
+    ffskill,
+    measure,
+    placement,
+    probe,
+    qa,
+    request,
+    timeline,
+    transcribe,
+    vision,
+)
 from harness.text import code_span
 
 PAUSE_BREAK_S = 0.3  # D6: группа рвётся на паузе дольше этого или на знаке конца фразы
 MAX_WORDS = 4
-HOOK_MAX_WORDS = 7  # D9
-FRAME_W = 1080
-FRAME_H = 1920
+HOOK_MAX_WORDS = 5  # авто-хук: дольше за 3 с не прочитать
+HOOK_SAMPLE_STEP = 3  # пока висит титр, лицо замеряется чаще: между замерами он не заезжает на голову
+FRAME_W = placement.FRAME_W
+FRAME_H = placement.FRAME_H
 SIDE_PX = 80  # поля текста слева и справа (как в `TalkingHead.tsx`)
 TEXT_WIDTH_PX = FRAME_W - 2 * SIDE_PX
-LINE_HEIGHT = 1.15
+LINE_HEIGHT = placement.LINE_HEIGHT
 CAPTION_SIZE = 84
 HOOK_SIZE = 76
 MIN_SIZE = 48  # ниже кегль не сжимается: дальше текст обрезается
+HOOK_HAIR_SIZE = 64  # с этого кегля титр обходит и волосы; мельче хук не работает — ложится на них
 SIZE_STEP = 4
 BOX_SHARE = 0.4  # доля высоты безопасной зоны под титр и под подпись (вместе 0,8: не сходятся)
 # Зазор текста от границы безопасной зоны считается от кегля: qa меряет рамки OCR (`.frames.json`),
@@ -309,8 +323,8 @@ def one_line_chunks(seg: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     return [[w] for w in seg]
 
 
-def auto_hook(words: list[dict[str, Any]]) -> str | None:
-    """D9: первая фраза — до знака конца фразы или паузы дольше 0,3 с, не длиннее 7 слов."""
+def first_phrase(words: list[dict[str, Any]]) -> list[str]:
+    """D9: первая фраза — до знака конца фразы или паузы дольше 0,3 с."""
     phrase: list[str] = []
     prev = None
     for w in words:
@@ -318,10 +332,210 @@ def auto_hook(words: list[dict[str, Any]]) -> str | None:
             break
         phrase.append(w["w"])
         prev = w
-        if measure.ends_sentence(w["w"]) or len(phrase) >= HOOK_MAX_WORDS:
+        if measure.ends_sentence(w["w"]):
             break
-    text = " ".join(phrase).rstrip(" ,;:.")
+    return phrase
+
+
+def auto_hook(words: list[dict[str, Any]]) -> str | None:
+    """Начало первой фразы, не длиннее `HOOK_MAX_WORDS` слов."""
+    text = " ".join(first_phrase(words)[:HOOK_MAX_WORDS]).rstrip(" ,;:.")
     return text or None
+
+
+def hook_note(own: str | None, words: list[dict[str, Any]], shown: str | None = None) -> str | None:
+    """Строка отчёта о длине хука: авто обрезал фразу или владелец задал длинный текст. `shown` —
+    что вышло после `fit_text`: обрезанный текст «как задан» не называется."""
+    if own is None:
+        if len(first_phrase(words)) > HOOK_MAX_WORDS:
+            return f"хук обрезан, задайте текст (первая фраза длиннее {HOOK_MAX_WORDS} слов)"
+    elif len(own.split()) > HOOK_MAX_WORDS:
+        fate = "показан как задан" if shown in (None, own) else "не помещается и показан обрезанным («…»)"
+        return f"хук длиннее {HOOK_MAX_WORDS} слов, {fate}"
+    return None
+
+
+# --- место текста относительно лица --------------------------------------------------------------
+
+
+def _hook_box(hook: dict[str, Any], zone_top: float) -> tuple[float, float]:
+    size = hook["fontSize"]
+    return placement.text_box(hook_top_px(size, zone_top), size, count_lines(hook["text"], size))
+
+
+def shrink_hook(
+    hook: dict[str, Any],
+    zone_top: float,
+    hair: list[placement.Area],
+    forehead: list[placement.Area],
+    usual: list[placement.Area] | None = None,
+) -> str | None:
+    """Кегль титра и заметка о нём. `hair` — области лица с волосами, `forehead` — от лба (их
+    проверяет приёмка), обе по всем замерам под титром; `usual` — от лба только на кадрах, что
+    смотрит приёмка.
+
+    Берётся наибольший кегль не меньше `HOOK_HAIR_SIZE`, не задевающий волосы; если такого нет —
+    наибольший, не задевающий лоб. Если лоб не обойти по всем замерам, но можно по кадрам приёмки,
+    берётся самый мелкий из таких (заезжает меньше всего). Не выходит и так — кегль остаётся.
+    """
+    size = hook["fontSize"]
+    sizes = range(size, MIN_SIZE - 1, -SIZE_STEP)
+
+    def clear(value: int, where: list[placement.Area]) -> bool:
+        return placement.fits(_hook_box({**hook, "fontSize": value}, zone_top), where)
+
+    def use(value: int) -> str:
+        hook.update(fontSize=value, topPx=round(hook_top_px(value, zone_top), 1))
+        return f"кегль {size} → {value} px"
+
+    for value in sizes:
+        if value >= HOOK_HAIR_SIZE and clear(value, hair):
+            note = use(value)
+            return None if value == size else f"{note}, чтобы не закрыть лицо и волосы"
+    for value in sizes:
+        if clear(value, forehead):
+            note = use(value)
+            if clear(value, hair):
+                return None if value == size else f"{note}, чтобы не закрыть лицо"
+            shrunk = "" if value == size else f" ({note})"
+            return f"лёг на волосы, потому что над головой тесно; лоб и лицо открыты{shrunk}"
+    if usual is not None and (passing := [value for value in sizes if clear(value, usual)]):
+        return (
+            f"{use(passing[-1])}, чтобы не закрыть лицо; между замерами приёмки всё равно чуть "
+            "задевает лоб — задайте текст короче"
+        )
+    return "закрывает лицо: над головой не помещается даже мелким кеглем, задайте текст короче"
+
+
+def place_captions(
+    groups: list[dict[str, Any]],
+    hook: dict[str, Any] | None,
+    faces: list[dict[str, Any]],
+    segments: list[tuple[int, int]],
+    zone: dict[str, Any],
+    headroom: float,
+    forehead: float,
+) -> tuple[list[dict[str, Any]], list[placement.Place], list[tuple[int, int]]]:
+    """Ставит группы субтитров мимо лица. Возвращает (группы, места по кадрам, скрытые отрезки).
+
+    Место под подбородком — прежнее, внизу зоны; над головой — вверху зоны. Пока висит титр,
+    верхние субтитры встают под него и стоят там до ближайшей склейки (без склейки — до конца
+    ролика): место не меняется вместе с исчезновением титра. Если хоть на одном кадре до склейки
+    там лоб или лицо — скрыты до конца титра. Группа, через которую проходит смена места, делится.
+
+    Над головой и под титром волосы (`headroom`) обходятся, пока есть куда: вместо запасного места
+    на лице и вместо скрытия субтитры ложатся на волосы, но не выше линии лба (`forehead`).
+    `faces` — ответ `vision` по кадрам, `segments` — клипы в кадрах ролика. Места в ответе — те, где
+    субтитры стоят на самом деле («под титром» тоже); отрезки, где они скрыты, в них не входят.
+    """
+    hair = {f["frame"]: placement.closed_areas(f, headroom) for f in faces if f["face"]}
+    brow = {f["frame"]: placement.closed_areas(f, forehead) for f in faces if f["face"]}
+    hook_end = hook["endFrame"] if hook else 0
+    in_title = {n for n in hair if n < hook_end}
+
+    def lines(group: dict[str, Any]) -> int:
+        return count_lines(" ".join(w["text"] for w in group["words"]), group["fontSize"])
+
+    def envelope(top_of: Any) -> tuple[float, float]:
+        boxes = [placement.text_box(top_of(g), g["fontSize"], lines(g)) for g in groups]
+        return min(b[0] for b in boxes), max(b[1] for b in boxes)
+
+    def low(g: dict[str, Any]) -> float:
+        return placement.block_top(g["bottomPx"], g["fontSize"], lines(g))
+
+    def high(g: dict[str, Any]) -> float:
+        return hook_top_px(g["fontSize"], zone["top"])
+
+    def under(g: dict[str, Any]) -> float:
+        assert hook is not None
+        title_bottom = _hook_box(hook, zone["top"])[1]
+        return title_bottom + placement.MARGIN_PX + placement.TEXT_ABOVE_EM * g["fontSize"]
+
+    if not groups:
+        return [], [], []
+    places = placement.choose(
+        segments,
+        [
+            (placement.BOTTOM, envelope(low), set(), hair),
+            (placement.TOP, envelope(high), in_title, hair),
+            (placement.TOP_HAIR, envelope(high), in_title, brow),
+        ],
+    )
+
+    def clear_under(closed: dict[int, list[placement.Area]], a: int, b: int) -> bool:
+        return placement.fits(envelope(under), [x for n in closed if a <= n < b for x in closed[n]])
+
+    # (начало, конец, место, закрывает лицо); место None — скрыты
+    spans: list[tuple[int, int, str | None, bool]] = []
+    for place in places:
+        for first, last in segments:
+            a, b = max(first, place.start), min(last, place.end)
+            if a >= b:
+                continue
+            if place.name == placement.BOTTOM or a >= hook_end:
+                spans.append((a, b, place.name, place.covers))
+            elif clear_under(hair, a, b):
+                spans.append((a, b, placement.UNDER_TITLE, False))
+            elif clear_under(brow, a, b):
+                spans.append((a, b, placement.UNDER_TITLE_HAIR, False))
+            else:
+                spans.append((a, min(b, hook_end), None, False))
+                if b > hook_end:
+                    spans.append((hook_end, b, place.name, place.covers))
+    merged: list[tuple[int, int, str | None, bool]] = []
+    for a, b, name, covers in spans:
+        if merged and merged[-1][2:] == (name, covers):
+            merged[-1] = (merged[-1][0], b, name, covers)
+        else:
+            merged.append((a, b, name, covers))
+    out: list[dict[str, Any]] = []
+    hidden: list[tuple[int, int]] = []
+    for group in groups:
+        size, n = group["fontSize"], lines(group)
+        for a, b, name, _ in merged:
+            start, end = max(group["startFrame"], a), min(group["endFrame"], b)
+            if start >= end:
+                continue
+            if name is None:
+                hidden.append((start, end))
+                continue
+            piece = {**group, "startFrame": start, "endFrame": end, "place": name}
+            if name != placement.BOTTOM:
+                below = name in (placement.UNDER_TITLE, placement.UNDER_TITLE_HAIR)
+                top = under(group) if below else high(group)
+                piece["bottomPx"] = round(placement.block_bottom_px(top, size, n), 1)
+            out.append(piece)
+    shown_places = [placement.Place(*span) for span in merged if span[2] is not None]
+    return out, shown_places, hidden
+
+
+def place_notes(
+    status: str,
+    reason: str | None,
+    places: list[placement.Place],
+    hidden: list[tuple[int, int]],
+    fps: int,
+) -> list[str]:
+    def span(a: int, b: int) -> str:
+        return qa.span(a / fps, b / fps)
+
+    if status == "failed":
+        return [f"лицо не проверено: {reason}; субтитры внизу зоны"]
+    if status == "none":
+        return ["лица в кадре нет: субтитры внизу зоны"]
+    out = [f"{p.name}, {span(p.start, p.end)}" for p in places if not p.covers]
+    out += [
+        f"{span(p.start, p.end)}: не помещаются ни под подбородком, ни над головой — оставлены внизу "
+        "зоны и закрывают лицо; снимите чуть дальше или поправьте «сдвиг кадра»"
+        for p in places
+        if p.covers
+    ]
+    if hidden:
+        out.append(
+            f"скрыты, пока висит титр ({span(min(a for a, _ in hidden), max(b for _, b in hidden))}): "
+            "под титром до ближайшей склейки лицо"
+        )
+    return out
 
 
 # --- музыка ------------------------------------------------------------------------------------
@@ -385,15 +599,16 @@ def music_gain(keyframes: list[tuple[float, float]]) -> list[list[float]]:
 
 def fit_frame(
     paths: dict[str, Any], video: Path, req: request.Request, work: Path
-) -> tuple[Path, str | None]:
-    """D11: кроп `fit.py --aspect 9:16 --fit crop` только для записи не 9:16. Возвращает (файл, заметка)."""
+) -> tuple[Path, str | None, dict[str, Any] | None]:
+    """D11: кроп `fit.py --aspect 9:16 --fit crop` только для записи не 9:16. Возвращает (файл, заметка,
+    окно кропа из ответа `fit.py` — в пикселях исходного кадра и после масштаба)."""
     info = probe.probe(paths, video)
     if abs(info["width"] * 16 - info["height"] * 9) <= max(info["width"], 16):
-        return video, None
+        return video, None, None
     crop_x = 0.5 + req.frame_shift / 200
     dest = work / "fitted.mp4"
     try:
-        ffskill.run_script(
+        done = ffskill.run_script(
             paths,
             "fit",
             str(video),
@@ -414,7 +629,9 @@ def fit_frame(
         raise AssembleError(f"кроп 9:16: {exc}") from exc
     if not dest.is_file():
         raise AssembleError("кроп 9:16: fit.py не создал файл")
-    return dest, f"кроп 9:16 по центру со сдвигом {req.frame_shift:g}%"
+    if not isinstance(done.get("crop"), dict):
+        raise AssembleError("кроп 9:16: fit.py не сообщил окно кропа")
+    return dest, f"кроп 9:16 по центру со сдвигом {req.frame_shift:g}%", done["crop"]
 
 
 def remotion_dir(paths: dict[str, Any]) -> Path:
@@ -558,6 +775,14 @@ def normalize_measured(
     )
 
 
+def _box_share(group: dict[str, Any]) -> list[float]:
+    """Рамка текста группы по раскладке, доли высоты: `qa` проверяет по ней и то, что не прочитала."""
+    size = group["fontSize"]
+    n = count_lines(" ".join(w["text"] for w in group["words"]), size)
+    box = placement.text_box(placement.block_top(group["bottomPx"], size, n), size, n)
+    return [round(y / FRAME_H, 4) for y in box]
+
+
 def render_report(res: dict[str, Any]) -> str:
     loud = res["loudness"]
     lines = [
@@ -580,6 +805,9 @@ def render_report(res: dict[str, Any]) -> str:
     ]
     lines += [f"- Выравнивание громкости: {n}" for n in res.get("leveled") or []]
     lines += [f"- Вписывание текста: {n}" for n in res["notes"]]
+    lines += [f"- Место субтитров: {n}" for n in res["place_notes"]]
+    if res["hook_note"]:
+        lines.append(f"- Хук: {res['hook_note']}")
     if res["timeline_note"]:
         lines.append(f"- Таймлайн: {res['timeline_note']}")
     if not res["verified"]:
@@ -673,26 +901,68 @@ def run_assemble(
 
     work = Path(tempfile.mkdtemp(prefix="assemble-", dir=work_root))
     try:
-        video, frame_note = fit_frame(paths, rough, req, work)
+        video, frame_note, crop = fit_frame(paths, rough, req, work)
         music = None
         if req.music is not None:
             if not req.music.is_file():
                 raise AssembleError(f"музыка {req.music} не найдена")
             keyframes = duck_keyframes(speech_intervals(spoken), info["duration_s"])
             music = (req.music.resolve(), music_gain(keyframes))
-        # 1. таймлайн
         clips = timeline.source_clips(cut_dir, total)
+        # 1. лицо на кадрах базовой картинки и место текста
+        starts = list(itertools.accumulate((b - a for _, a, b in clips), initial=0))
+        segments = [(a, min(b, total)) for a, b in itertools.pairwise(starts) if a < total]
+        segments[-1] = (segments[-1][0], total)
+        face = tolerances["face"]
+        usual = vision.sample_numbers(
+            total,
+            max(1, round(fps / float(face["samples_per_second"]))),
+            [n for a, b in segments for n in (a, b - 1)],
+        )
+        dense = range(0, hook["endFrame"] if hook else 0, HOOK_SAMPLE_STEP)
+        numbers = sorted({*usual, *dense})
+        faces, status, reason = [], "ok", None
+        try:
+            faces = vision.video_frames(paths, video, numbers, work)
+        except vision.VisionError as exc:
+            status, reason = "failed", str(exc)
+        if status == "ok" and not any(f["face"] for f in faces):
+            status = "none"
+        headroom, forehead = float(face["headroom"]), float(face["forehead"])
+        if hook:
+            window = [f for f in faces if f["frame"] < hook["endFrame"]]
+            hair = [a for f in window for a in placement.closed_areas(f, headroom)]
+            brow = [a for f in window for a in placement.closed_areas(f, forehead)]
+            sampled = [a for f in window if f["frame"] in usual for a in placement.closed_areas(f, forehead)]
+            if hair and (note := shrink_hook(hook, zone["top"], hair, brow, sampled)):
+                notes.append(f"титр: {note}")
+        shown, places, hidden = place_captions(
+            groups, hook, faces, segments, zone, headroom, forehead
+        )
+        # 2. таймлайн
         in_clips = sum(b - a for _, a, b in clips)
         timeline_note = (
             None if in_clips == total else f"в клипах {in_clips} кадров, в rough.mp4 {total}"
         )
         doc_timeline = timeline.build(
-            fps=fps, width=FRAME_W, height=FRAME_H, total_frames=total, base=rough,
-            clips=clips, groups=groups, hook=hook, music=music,
+            fps=fps, width=FRAME_W, height=FRAME_H, total_frames=total, base=rough, crop=crop,
+            clips=clips, groups=shown, hook=hook, music=music,
+            face={
+                "status": status, "reason": reason, "headroom": headroom, "forehead": forehead,
+                "frames": [
+                    {"frame": f["frame"], **f["face"], **({"others": f["others"]} if f.get("others") else {})}
+                    for f in faces
+                    if f["face"]
+                ],
+            },
+            places=[
+                {"startFrame": p.start, "endFrame": p.end, "place": p.name, "covers": p.covers}
+                for p in places
+            ],
         )  # fmt: skip
         timeline_path = reel.parent / timeline.FILE_NAME
         timeline.save(doc_timeline, timeline_path)
-        # 2. props из таймлайна, 3. рендер и громкость
+        # 3. props из таймлайна, 4. рендер и громкость
         passes, leveled = render_timeline(paths, doc_timeline, video, work, reel, tolerances)
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -709,11 +979,17 @@ def run_assemble(
                 "start": round(g["startFrame"] / fps, 3),
                 "end": round(g["endFrame"] / fps, 3),
                 "text": " ".join(w["text"] for w in g["words"]),
+                "box": _box_share(g),
             }
-            for g in groups
+            for g in shown
         ],
         "hook": (
-            {"text": hook_text, "start": 0.0, "end": round(hook["endFrame"] / fps, 3)} if hook else None
+            {
+                "text": hook_text, "start": 0.0, "end": round(hook["endFrame"] / fps, 3),
+                "box": [round(y / FRAME_H, 4) for y in _hook_box(hook, zone["top"])],
+            }
+            if hook
+            else None
         ),
     }
     captions_path = reel.parent / "captions.json"
@@ -734,7 +1010,9 @@ def run_assemble(
         "frame_note": frame_note,
         "subtitles_mode": req.subtitles_mode,
         "caption_words": len(words),
-        "groups": len(groups),
+        "groups": len(shown),
+        "place_notes": place_notes(status, reason, places, hidden, fps) if groups or hook else [],
+        "hook_note": hook_note(req.hook, spoken, hook_text) if hook else None,
         "hook": hook_text,
         "music": req.music.name if req.music else None,
         "language": language,

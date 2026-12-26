@@ -71,14 +71,19 @@ def build(
     height: int,
     total_frames: int,
     base: Path,
+    crop: dict[str, Any] | None = None,
     clips: list[tuple[str, int, int]],
     groups: list[dict[str, Any]],
     hook: dict[str, Any] | None,
     music: tuple[Path, list[list[float]]] | None,
     mode: str = MODE_HEAD,
+    face: dict[str, Any] | None = None,
+    places: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Документ таймлайна. `groups` и `hook` — раскладка `assemble` в кадрах, `music` — файл и
-    ключевые кадры `[секунды, множитель]`."""
+    ключевые кадры `[секунды, множитель]`. `crop` — окно, вырезанное из `base` перед рендером (запись не
+    9:16): рамки лица сняты с этого окна. `face` — рамки лица на кадрах (после кропа), `places` —
+    выбранное место субтитров: следующим этапам не нужно запускать Vision заново (D10)."""
     placed, at = [], 0
     for file, a, b in clips:
         placed.append(
@@ -117,8 +122,10 @@ def build(
         "durationFrames": total_frames,
         "durationSeconds": _seconds(total_frames, fps),
         "mode": mode,
-        "base": {"file": str(base)},
+        "base": {"file": str(base), **({} if crop is None else {"crop": crop})},
         "clips": placed,
+        **({} if face is None else {"face": face}),
+        **({} if places is None else {"places": places}),
         "layers": {
             "subtitles": [timed(g, g["startFrame"]) for g in groups],
             "title": timed(hook, 0) if hook else None,

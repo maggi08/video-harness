@@ -3,7 +3,7 @@
 Допуски читаются только из `config/tolerances.yaml` (AC-4.6): ни параметра функции, ни флага
 CLI, ни переменной окружения, которые их меняют. Вердикты:
 PASS/FAIL — блокирующие строки (формат, громкость, громкость по кускам речи, хук, субтитры,
-безопасная зона, длительность из заявки); «справочно» — темп, число планов, медиана плана и
+безопасная зона, лицо не закрыто, длительность из заявки); «справочно» — темп, число планов, медиана плана и
 длительность против образца; «не проверено» — сверка субтитров с речью для языка вне
 `config/cut.yaml: full_languages`. Код выхода ≠ 0 только при FAIL.
 
@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from harness import audio, config, ffskill, measure, probe, request, transcribe
+from harness import audio, config, ffskill, measure, placement, probe, request, transcribe, vision
 from harness.profile import num
 from harness.text import code_span, display_name
 
@@ -347,20 +347,40 @@ class OwnText:
             return self.hook[2]
         return []
 
-    def owns(self, t: float, text: str, similarity: float) -> bool:
+    def owns(
+        self, t: float, text: str, similarity: float, fold: Callable[[str], str] = measure.fold
+    ) -> bool:
         """Не меньше половины слов строки нечётко совпало со словами подписи, видимой в кадре, или титра."""
-        line = [measure.fold(w) for w in _tokens(text)]
-        if not line:
-            return False
         for pool in (self._subtitle_pool(t), self._hook_pool(t)):
-            hit = sum(any(_close(w, c, similarity) for c in pool) for w in line)
-            if hit and hit >= OWN_TEXT_SHARE * len(line):
+            if _matches(text, pool, similarity, fold):
                 return True
-        return self.unknown_hook_until is not None and t <= self.unknown_hook_until
+        return (
+            bool(_tokens(text))
+            and self.unknown_hook_until is not None
+            and t <= self.unknown_hook_until
+        )
 
 
 def _close(a: str, b: str, similarity: float) -> bool:
     return a == b or difflib.SequenceMatcher(None, a, b).ratio() >= similarity
+
+
+def _matches(text: str, pool: list[str], similarity: float, fold: Callable[[str], str]) -> bool:
+    """Не меньше половины слов строки нашлось среди слов `pool`."""
+    line = [fold(w) for w in _tokens(text)]
+    words = [fold(w) for w in pool]
+    hit = sum(any(_close(w, c, similarity) for c in words) for w in line)
+    return bool(hit) and hit >= OWN_TEXT_SHARE * len(line)
+
+
+# Vision не читает по-казахски и путает латиницу с кириллицей: обе стороны сравнения сводятся к
+# одним буквам (қ→к, ө→о, ә→е…)
+_LOOKALIKE = str.maketrans("қөұүңғәһiaeopcxy", "коуунгехіаеорсху")
+
+
+def fold_read(word: str) -> str:
+    """Слово для сравнения прочитанного Vision с нашим."""
+    return measure.fold(word).translate(_LOOKALIKE)
 
 
 @functools.lru_cache(maxsize=8)
@@ -498,6 +518,169 @@ def zone_rows(
             )
         )
     return rows
+
+
+# --- лицо не закрыто ------------------------------------------------------------------------
+
+HOOK_FADE_S = 0.2  # титр в конце гаснет (6 кадров): не прочитан — не значит, что его нет
+
+
+@dataclass
+class Shown:
+    """Наш текст по раскладке: когда виден и где (`box` — доли высоты; у старых субтитров нет)."""
+
+    start: float
+    end: float
+    words: list[str]
+    text: str
+    box: tuple[float, float] | None
+    title: bool = False
+    cue: bool = False  # реплика .srt: ролик показывает её порциями по 1–4 слова
+
+
+def read_shown(path: Path | None) -> list[Shown]:
+    """Группы и титр из `captions.json` или реплики `.srt`; нет файла или он другой — пусто."""
+    if path is None:
+        return []
+    try:
+        doc = _read_source(path)
+        cue = path.suffix.lower() == ".srt"
+        if cue:
+            items = [(c, False) for c in doc]
+        else:
+            items = [(g, False) for g in doc.get("groups") or []]
+            if isinstance(doc.get("hook"), dict) and doc["hook"].get("text"):
+                items.append((doc["hook"], True))
+        out = []
+        for item, title in items:
+            box = item.get("box")
+            start, end, text = float(item["start"]), float(item["end"]), str(item["text"])
+            placed = None if box is None else (float(box[0]), float(box[1]))
+            out.append(Shown(start, end, _tokens(text), text, placed, title, cue))
+        return out
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+        return []
+
+
+def _words_read(words: list[str], read: list[str], similarity: float) -> int:
+    """Сколько слов группы нашлось в прочитанных строках."""
+    seen = [fold_read(w) for line in read for w in _tokens(line)]
+    return sum(any(_close(fold_read(w), s, similarity) for s in seen) for w in words)
+
+
+def _face_row(ours: str, verdict: str, details: list[str], data: dict[str, Any] | None = None) -> dict[str, Any]:
+    return _row(
+        "face", "лицо не закрыто", ours, "—", "текст не пересекает лицо", verdict,
+        details=details, data=data,
+    )  # fmt: skip
+
+
+def face_row(
+    frames: list[dict[str, Any]],
+    fps: float,
+    own: OwnText | None,
+    shown: list[Shown],
+    tolerances: dict[str, Any],
+) -> dict[str, Any]:
+    """Наш текст против области лица на каждом проверенном кадре (`vision.video_frames`, с текстом).
+
+    Без сведений о нашем тексте (нет `--subs`) и без прочитанных строк — «не проверено»: сказать,
+    что лицо открыто, не по чему.
+
+    Текст берётся двумя путями: прочитанное Vision, опознанное как наше, и рамки раскладки из
+    `captions.json`. Текст без рамки, который должен быть на кадре: прочитано не больше половины
+    слов — FAIL, прочитано не всё — «не проверено» (непрочитанная строка могла лечь на лицо).
+    Реплика `.srt` показывается порциями, для неё хватает одной прочитанной строки.
+
+    Закрытая область — от лба (`face.forehead`) до подбородка.
+    """
+    forehead = _tol(tolerances, "face", "forehead")
+    similarity = _tol(tolerances, "subtitles", "name_similarity")
+    faced = [f for f in frames if f["face"]]
+    if not faced:
+        return _face_row("лица нет", INFO, ["лицо ни на одном кадре не найдено"])
+    if own is None and not shown and not any(f.get("lines") for f in faced):
+        return _face_row(
+            "лицо не проверено",
+            UNCHECKED,
+            ["нет ни субтитров и титра (`--subs`), ни прочитанного текста: сравнивать с лицом нечего"],
+        )
+    covered: list[tuple[float, str]] = []
+    unread: list[tuple[float, str]] = []
+    partial: list[tuple[float, str]] = []
+    for frame in faced:
+        n = frame["frame"]
+        t = n / fps
+        areas = placement.closed_areas(frame, forehead)
+        boxes: list[tuple[tuple[float, float, float, float], str]] = []
+        read = []
+        for line in frame.get("lines") or []:
+            if own is not None and not own.owns(t, line["text"], similarity, fold_read):
+                continue
+            x0, y0, x1, y1 = line["box"]
+            boxes.append(((x0 * placement.FRAME_W, y0 * placement.FRAME_H,
+                           x1 * placement.FRAME_W, y1 * placement.FRAME_H), line["text"]))  # fmt: skip
+            read.append(line["text"])
+        for item in shown:
+            end = item.end - HOOK_FADE_S if item.title and item.box is None else item.end
+            if not round(item.start * fps) <= n < round(end * fps):
+                continue
+            if item.box is not None:  # по ширине подпись занимает всё поле текста
+                boxes.append(((0.0, item.box[0] * placement.FRAME_H,
+                               placement.FRAME_W, item.box[1] * placement.FRAME_H), item.text))  # fmt: skip
+            elif item.cue:
+                if not any(_matches(line, item.words, similarity, fold_read) for line in read):
+                    unread.append((t, item.text))
+            elif 2 * (hit := _words_read(item.words, read, similarity)) <= len(item.words):
+                unread.append((t, item.text))
+            elif hit < len(item.words):
+                partial.append((t, item.text))
+        for (x0, y0, x1, y1), text in boxes:
+            if any(x0 < a.x1 and x1 > a.x0 and y0 < a.y1 and y1 > a.y0 for a in areas):
+                covered.append((t, text))
+                break
+    details = _truncated(covered, lambda c: f"с {fmt(c[0], 2)} с: {code_span(c[1], 40)} на лице")
+    details += _truncated(
+        unread, lambda c: f"с {fmt(c[0], 2)} с: {code_span(c[1], 40)} не прочитан, проверить нечем"
+    )
+    details += _truncated(
+        partial,
+        lambda c: f"с {fmt(c[0], 2)} с: {code_span(c[1], 40)} прочитан не целиком, остальное не проверено",
+    )
+    if covered:
+        details.append("снимите чуть дальше (лицо мельче в кадре) или поправьте «сдвиг кадра»")
+    return _face_row(
+        f"на лице {len(covered)} из {len(faced)} кадров с лицом"
+        + (f", не прочитано {len(unread)}" if unread else "")
+        + (f", прочитано не целиком {len(partial)}" if partial else ""),
+        FAIL if covered or unread else UNCHECKED if partial else PASS,
+        details,
+        {
+            "covered": [{"t": round(t, 3), "text": x} for t, x in covered],
+            "unread": [{"t": round(t, 3), "text": x} for t, x in unread],
+            "partial": [{"t": round(t, 3), "text": x} for t, x in partial],
+        },
+    )
+
+
+def check_face(
+    paths: dict[str, Any],
+    video: Path,
+    m: dict[str, Any],
+    work_dir: Path,
+    own: OwnText | None,
+    shown: list[Shown],
+    tolerances: dict[str, Any],
+) -> dict[str, Any]:
+    fps = m["fps"] or _tol(tolerances, "format", "fps")
+    step = max(1, round(fps / _tol(tolerances, "face", "samples_per_second")))
+    numbers = vision.sample_numbers(round(m["duration_s"] * fps), step)
+    try:
+        work_dir.mkdir(parents=True, exist_ok=True)
+        frames = vision.video_frames(paths, video, numbers, work_dir, text=True)
+    except (vision.VisionError, OSError) as exc:
+        return _face_row("лицо не проверено", FAIL, [f"лицо не проверено: {display_name(exc, 300)}"])
+    return face_row(frames, fps, own, shown, tolerances)
 
 
 # --- субтитры ------------------------------------------------------------------------------
@@ -956,6 +1139,7 @@ def run_qa(
     rows += subtitle_rows(req, subs_path, sidecars, tolerances)
     own = read_own_text(subs_path, hook_window_s)
     rows += zone_rows(frames, why_no_frames, tolerances, own)
+    rows.append(check_face(paths, video, m, work_dir, own, read_shown(subs_path), tolerances))
     rows += request_duration_row(m, req, tolerances)
     rows += reference_rows(m, reference, tolerances)
     failed = [r["id"] for r in rows if r["verdict"] == FAIL]

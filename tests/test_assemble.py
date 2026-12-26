@@ -87,11 +87,11 @@ def test_groups_break_on_pause_and_sentence_end_and_stay_balanced():
     assert groups[1]["endFrame"] == round(0.8 * FPS)  # перед паузой подпись гаснет с речью
 
 
-def test_auto_hook_is_first_phrase_up_to_seven_words():
+def test_auto_hook_is_first_phrase_up_to_five_words():
     words = _w([(w, a, b) for w, a, b in WHISPER_WORDS])
     assert assemble.auto_hook(words) == "Привет друзья, сегодня покажу монтаж"
     long = _w([(f"слово{i}", i * 0.2, i * 0.2 + 0.15) for i in range(12)])
-    assert len(assemble.auto_hook(long).split()) == 7
+    assert len(assemble.auto_hook(long).split()) == 5
     assert assemble.auto_hook([]) is None
 
 
@@ -444,7 +444,7 @@ def test_fit_frame_crops_16_9_to_9_16_and_shift_moves_the_crop(tmp_path):
     for shift in (0.0, 60.0):
         work = tmp_path / f"w{int(shift)}"
         work.mkdir()
-        fitted, note = assemble.fit_frame(PATHS, src, request.Request(frame_shift=shift), work)
+        fitted, note, _ = assemble.fit_frame(PATHS, src, request.Request(frame_shift=shift), work)
         info = probe.probe(PATHS, fitted)
         assert (info["width"], info["height"]) == (1080, 1920)
         assert info["fps"] == pytest.approx(30, abs=0.01) and info["has_audio"]
@@ -458,8 +458,8 @@ def test_fit_frame_crops_16_9_to_9_16_and_shift_moves_the_crop(tmp_path):
 def test_fit_frame_leaves_a_vertical_recording_alone(tmp_path):
     path = tmp_path / "vertical.mp4"
     _ff("-f", "lavfi", "-i", "color=c=black:s=1080x1920:r=30:d=1", "-pix_fmt", "yuv420p", str(path))
-    same, note = assemble.fit_frame(PATHS, path, request.Request(), tmp_path)
-    assert same == path and note is None
+    same, note, crop = assemble.fit_frame(PATHS, path, request.Request(), tmp_path)
+    assert same == path and note is None and crop is None
 
 
 def test_ac_6_4_music_level_in_the_render_is_15_db_lower_inside_speech(tmp_path):

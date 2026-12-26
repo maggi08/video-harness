@@ -362,7 +362,10 @@ def _accepted(tmp_path, *, qa_passed=True, status_passed=True):
     v1 = tmp_path / "out" / "v1"
     v1.mkdir(parents=True)
     (v1 / "draft.mp4").write_bytes(b"draft")
-    rows = [{"id": "size", "param": "размер", "verdict": "PASS" if qa_passed else "FAIL", "details": []}]
+    rows = [
+        {"id": "size", "param": "размер", "verdict": "PASS" if qa_passed else "FAIL", "details": []},
+        {"id": "face", "param": "лицо не закрыто", "verdict": "PASS", "details": []},
+    ]
     (v1 / "qa.json").write_text(json.dumps({"passed": qa_passed, "rows": rows}), encoding="utf-8")
     (v1 / "status.json").write_text(
         json.dumps(
@@ -376,6 +379,15 @@ def _accepted(tmp_path, *, qa_passed=True, status_passed=True):
         encoding="utf-8",
     )
     return v1
+
+
+def test_export_refuses_a_version_accepted_without_the_face_check(tmp_path):
+    v1 = _accepted(tmp_path)
+    rows = [{"id": "size", "param": "размер", "verdict": "PASS", "details": []}]
+    _rewrite(v1, {"passed": True, "rows": rows})  # приёмка старой версии: строки про лицо нет
+    res = reel.run_export(PATHS, tmp_path)
+    assert res["code"] == 1 and "лицо не закрыто" in res["lines"][0] and "reel run" in res["lines"][0]
+    assert not (v1 / "final.mp4").exists()
 
 
 def test_export_refuses_a_draft_changed_after_acceptance(tmp_path):
