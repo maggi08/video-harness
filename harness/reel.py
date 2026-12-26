@@ -339,6 +339,8 @@ def render_report(ctx: dict[str, Any]) -> str:
             f"музыка: {code_span(a['music']) if a['music'] else 'без музыки'}"),
             f"- Громкость: {loud['lufs']} LUFS, пик {loud['true_peak']} dBTP",
         ]
+        if a.get("timeline_note"):
+            lines.append(f"- Таймлайн: {a['timeline_note']}")
     lines.append(f"- Ориентир по стилю: {ctx['style_source']} (`style.md`)")
     if req.wishes:
         lines.append(f"- Пожелания из заявки (агент учитывает вручную): {code_span(req.wishes, 500)}")

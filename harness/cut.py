@@ -341,24 +341,65 @@ def frame_align(keep: list[tuple[float, float]]) -> list[tuple[float, float]]:
     return out
 
 
+def frame_numbers(keep: list[tuple[float, float]]) -> list[tuple[int, int]]:
+    """Куски на сетке кадров (`frame_align`) → номера кадров [первый, следующий за последним)."""
+    return [(round(a * FPS), max(round(b * FPS), round(a * FPS) + 1)) for a, b in keep]
+
+
+def clip_frames(cutlist: dict[str, Any]) -> list[tuple[int, int]]:
+    """Куски записи в кадрах по `cutlist.json`: какие кадры `source.mp4` вошли в `rough.mp4`.
+
+    Точная нарезка пишет их в `keep_frames`. В папке без этого признака `trim` получал секунды с
+    4 знаками: в кадры шли все, чьё время не меньше начала и меньше конца (у 3,8667 это лишний
+    кадр 116), — место клипа считается по тому же правилу.
+    """
+    try:
+        if "keep_frames" in cutlist:
+            return [(int(a), int(b)) for a, b in cutlist["keep_frames"]]
+        return [
+            (
+                math.ceil(round(float(k["start"]), 4) * FPS - 1e-9),
+                math.ceil(round(float(k["end"]), 4) * FPS - 1e-9),
+            )
+            for k in cutlist["keep"]
+        ]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise CutError(f"cutlist.json: не читаются куски keep/keep_frames: {exc!r}") from exc
+
+
 def filter_graph(keep: list[tuple[float, float]], fade_s: float, has_audio: bool) -> str:
-    """Граф ffmpeg: trim/atrim каждого куска, затухание `fade_s` на каждом стыке звука, concat."""
-    lines: list[str] = []
+    """Граф ffmpeg: trim/atrim каждого куска, затухание `fade_s` на каждом стыке звука, concat.
+
+    Видео режется по номерам кадров, звук — по тем же границам в сэмплах: секунды с округлением
+    захватывали лишний кадр. `fps` и `aresample` ставят оба потока на сетку от нуля.
+    """
+    frames = frame_numbers(keep)
+    count = len(frames)
+    samples = int(audio.SAMPLE_RATE) // FPS  # сэмплов на кадр
+    lines = [
+        f"[0:v]fps={FPS}:start_time=0,split={count}" + "".join(f"[vi{n}]" for n in range(count))
+    ]
+    if has_audio:
+        lines.append(
+            f"[0:a]aresample={audio.SAMPLE_RATE}:async=1:first_pts=0,asplit={count}"
+            + "".join(f"[ai{n}]" for n in range(count))
+        )
     pads: list[str] = []
-    for n, (a, b) in enumerate(keep):
-        length = b - a
+    for n, (a, b) in enumerate(frames):
+        length = (b - a) / FPS
         fade = min(fade_s, length / 2)
-        lines.append(f"[0:v]trim=start={a:.4f}:end={b:.4f},setpts=PTS-STARTPTS[v{n}]")
+        lines.append(f"[vi{n}]trim=start_frame={a}:end_frame={b},setpts=PTS-STARTPTS[v{n}]")
         pads.append(f"[v{n}]")
         if has_audio:
             lines.append(
-                f"[0:a]atrim=start={a:.4f}:end={b:.4f},asetpts=PTS-STARTPTS,"
+                f"[ai{n}]atrim=start_sample={a * samples}:end_sample={b * samples},"
+                f"asetpts=PTS-STARTPTS,"
                 f"afade=t=in:st=0:d={fade:.4f},"
                 f"afade=t=out:st={length - fade:.4f}:d={fade:.4f}[a{n}]"
             )
             pads.append(f"[a{n}]")
     out = "[v]" + ("[a]" if has_audio else "")
-    lines.append(f"{''.join(pads)}concat=n={len(keep)}:v=1:a={1 if has_audio else 0}{out}")
+    lines.append(f"{''.join(pads)}concat=n={count}:v=1:a={1 if has_audio else 0}{out}")
     return ";\n".join(lines) + "\n"
 
 
@@ -641,7 +682,14 @@ def run_cut(
         for w in words_doc.get("words", [])
     ]
     plan = plan_cut(words, sil, duration, cfg, full=full)
-    keep = frame_align(plan.keep)
+    frames = frame_numbers(frame_align(plan.keep))
+    if info["video_duration_s"] is not None:  # звук длиннее картинки: кадров дальше конца нет
+        # конец картинки на сетке от старта файла: `fps` заполняет начало до неё первым кадром;
+        # половина кадра — вверх, как округляет ffmpeg
+        video_end = info["video_offset_s"] + info["video_duration_s"]
+        video_frames = math.floor(video_end * FPS + 0.5)
+        frames = [(a, min(b, video_frames)) for a, b in frames if a < video_frames]
+    keep = [(a / FPS, b / FPS) for a, b in frames]  # слова и отчёт — по тем же кадрам, что видео
     if not keep:
         raise CutError("после нарезки ничего не осталось: проверьте записи и пороги (--set)")
 
@@ -715,6 +763,8 @@ def run_cut(
         "words_before": len(words),
         "words_after": len(cut_words),
         "keep": [{"start": round(a, 4), "end": round(b, 4)} for a, b in keep],
+        "fps": FPS,
+        "keep_frames": [list(k) for k in frames],  # признак точной резки, источник истины
         "removals": removals,
         "kept_words": [{"w": w.text, "start": w.start, "end": w.end} for w in plan.kept_words],
         "fade_s": cfg["fade_s"],

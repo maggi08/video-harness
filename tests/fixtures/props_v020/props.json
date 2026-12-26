@@ -1,0 +1,200 @@
+{
+ "frames": 264,
+ "cases": {
+  "music_auto_hook": {
+   "request": "язык: ru\nимена и термины: Монтаж\nмузыка: tone.wav\nхук: авто\n",
+   "props": {
+    "videoSrc": "video.mp4",
+    "durationInFrames": 264,
+    "groups": [
+     {
+      "startFrame": 0,
+      "endFrame": 19,
+      "fontSize": 84,
+      "bottomPx": 534.1,
+      "words": [
+       {
+        "text": "Привет",
+        "startFrame": 0
+       },
+       {
+        "text": "друзья,",
+        "startFrame": 5
+       }
+      ]
+     },
+     {
+      "startFrame": 19,
+      "endFrame": 47,
+      "fontSize": 84,
+      "bottomPx": 534.1,
+      "words": [
+       {
+        "text": "сегодня",
+        "startFrame": 19
+       },
+       {
+        "text": "покажу",
+        "startFrame": 28
+       }
+      ]
+     },
+     {
+      "startFrame": 47,
+      "endFrame": 65,
+      "fontSize": 84,
+      "bottomPx": 534.1,
+      "words": [
+       {
+        "text": "Монтаж.",
+        "startFrame": 47
+       }
+      ]
+     },
+     {
+      "startFrame": 83,
+      "endFrame": 115,
+      "fontSize": 84,
+      "bottomPx": 534.1,
+      "words": [
+       {
+        "text": "это",
+        "startFrame": 83
+       },
+       {
+        "text": "очень",
+        "startFrame": 90
+       },
+       {
+        "text": "важная,",
+        "startFrame": 98
+       }
+      ]
+     },
+     {
+      "startFrame": 115,
+      "endFrame": 136,
+      "fontSize": 84,
+      "bottomPx": 534.1,
+      "words": [
+       {
+        "text": "это",
+        "startFrame": 115
+       },
+       {
+        "text": "очень",
+        "startFrame": 128
+       }
+      ]
+     },
+     {
+      "startFrame": 136,
+      "endFrame": 167,
+      "fontSize": 84,
+      "bottomPx": 534.1,
+      "words": [
+       {
+        "text": "важная",
+        "startFrame": 136
+       },
+       {
+        "text": "короткая",
+        "startFrame": 152
+       }
+      ]
+     },
+     {
+      "startFrame": 167,
+      "endFrame": 227,
+      "fontSize": 84,
+      "bottomPx": 534.1,
+      "words": [
+       {
+        "text": "фраза",
+        "startFrame": 167
+       },
+       {
+        "text": "Спасибо",
+        "startFrame": 183
+       }
+      ]
+     },
+     {
+      "startFrame": 227,
+      "endFrame": 249,
+      "fontSize": 84,
+      "bottomPx": 534.1,
+      "words": [
+       {
+        "text": "за",
+        "startFrame": 227
+       },
+       {
+        "text": "внимание",
+        "startFrame": 241
+       }
+      ]
+     }
+    ],
+    "hook": {
+     "text": "Привет друзья, сегодня покажу монтаж",
+     "endFrame": 90,
+     "fontSize": 76,
+     "topPx": 324.7
+    },
+    "music": {
+     "src": "music.wav",
+     "gain": [
+      [
+       0.0,
+       0.044668
+      ],
+      [
+       2.16,
+       0.044668
+      ],
+      [
+       2.31,
+       0.251189
+      ],
+      [
+       2.61,
+       0.251189
+      ],
+      [
+       2.76,
+       0.044668
+      ],
+      [
+       8.3,
+       0.044668
+      ],
+      [
+       8.45,
+       0.251189
+      ],
+      [
+       8.8,
+       0.251189
+      ]
+     ]
+    }
+   }
+  },
+  "own_long_hook": {
+   "request": "язык: ru\nсубтитры: без\nхук: Три ошибки которые совершают почти все новички при монтаже первого ролика и из-за которых зритель уходит на третьей секунде\n",
+   "props": {
+    "videoSrc": "video.mp4",
+    "durationInFrames": 264,
+    "groups": [],
+    "hook": {
+     "text": "Три ошибки которые совершают почти все новички при монтаже первого ролика и из-за которых зритель уходит на третьей секунде",
+     "endFrame": 90,
+     "fontSize": 64,
+     "topPx": 322.5
+    },
+    "music": null
+   }
+  }
+ }
+}

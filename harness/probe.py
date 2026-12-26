@@ -36,7 +36,9 @@ def _tag(stream: dict[str, Any], key: str) -> str | None:
 
 
 def probe(paths: dict[str, Any], video: Path, timeout: int = 120) -> dict[str, Any]:
-    """Поля: duration_s, width/height (как видит зритель, после поворота), fps, rotation, has_audio.
+    """Поля: duration_s, video_duration_s (None, если поток её не знает), video_offset_s (на сколько
+    картинка начинается позже файла), width/height (как видит зритель, после поворота), fps,
+    rotation, has_audio.
 
     Для `ingest`: video_codec, pix_fmt, color_transfer/color_primaries/color_space (None, если не
     размечены), audio_codec (None, если дорожки нет).
@@ -69,11 +71,17 @@ def probe(paths: dict[str, Any], video: Path, timeout: int = 120) -> dict[str, A
     rotation = _rotation(video_stream)
     if rotation in (90, 270):
         width, height = height, width
-    duration = (data.get("format") or {}).get("duration") or video_stream.get("duration")
+    container = data.get("format") or {}
+    duration = container.get("duration") or video_stream.get("duration")
     if duration is None:
         raise ProbeError("ffprobe не знает длительность")
+    # ffmpeg отсчитывает время от старта файла — самой ранней из дорожек
+    offset = float(video_stream.get("start_time") or 0) - float(container.get("start_time") or 0)
     return {
         "duration_s": round(float(duration), 3),
+        # длина именно картинки: `duration_s` — по самой длинной дорожке
+        "video_duration_s": float(video_stream["duration"]) if video_stream.get("duration") else None,
+        "video_offset_s": offset,
         "width": width,
         "height": height,
         "fps": _fps(video_stream),

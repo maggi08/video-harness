@@ -1,8 +1,9 @@
 """`harness assemble`: `rough.mp4` + `words.cut.json` → `reel.mp4` в Remotion (композиция `TalkingHead`).
 
-Раскладка субтитров, титра и громкости музыки считается здесь (проверяется тестами), Remotion только
-рисует по props. Рядом с исходниками ничего не пишется: видео и музыка для Remotion кладутся во
-временную public-папку (жёсткая ссылка или копия). Звук финала — AAC 48 кГц 128 кбит/с (D10).
+Раскладка субтитров, титра и громкости музыки считается здесь (проверяется тестами) и складывается в
+`timeline.json` рядом с роликом (`timeline.py`); props берутся из него, Remotion только по ним
+рисует. Рядом с исходниками ничего не пишется: видео и музыка для Remotion кладутся во временную
+public-папку (жёсткая ссылка или копия). Звук финала — AAC 48 кГц 128 кбит/с (D10).
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from harness import audio, config, ffskill, measure, probe, qa, request, transcribe
+from harness import audio, config, ffskill, measure, probe, qa, request, timeline, transcribe
 from harness.text import code_span
 
 PAUSE_BREAK_S = 0.3  # D6: группа рвётся на паузе дольше этого или на знаке конца фразы
@@ -579,12 +580,43 @@ def render_report(res: dict[str, Any]) -> str:
     ]
     lines += [f"- Выравнивание громкости: {n}" for n in res.get("leveled") or []]
     lines += [f"- Вписывание текста: {n}" for n in res["notes"]]
+    if res["timeline_note"]:
+        lines.append(f"- Таймлайн: {res['timeline_note']}")
     if not res["verified"]:
         lines.append(
             f"- Язык {res['language'] or 'не определён'}: субтитры поставлены как распознались, не проверено "
             "(только паузы, `captions.json: verified=false`)"
         )
     return "\n".join(lines) + "\n"
+
+
+def render_timeline(
+    paths: dict[str, Any],
+    doc: dict[str, Any],
+    video: Path,
+    work: Path,
+    reel: Path,
+    tolerances: dict[str, Any],
+) -> tuple[int, list[str]]:
+    """Props из таймлайна → рендер Remotion → громкость в `reel`. `video` — базовая картинка
+    (`rough.mp4` или её кроп). Возвращает (проходов нормализации, строки выравнивания).
+
+    Негодный таймлайн — `timeline.TimelineError` до рендера.
+    """
+    props = timeline.props(doc)
+    public = work / "public"
+    public.mkdir()
+    transcribe.link_or_copy(video, public / props["videoSrc"])
+    if props["music"] is not None:
+        transcribe.link_or_copy(Path(doc["layers"]["music"]["file"]), public / props["music"]["src"])
+    rendered = work / "render.mp4"
+    render(paths, props, public, rendered, work)
+    if not probe.probe(paths, rendered)["has_audio"]:
+        shutil.copyfile(rendered, reel)
+        return 0, []
+    source, leveled = level_speech(paths, rendered, work)
+    passes, _ = normalize_measured(paths, source, reel, tolerances["loudness"])
+    return passes, leveled
 
 
 def run_assemble(
@@ -597,6 +629,7 @@ def run_assemble(
 ) -> dict[str, Any]:
     """Весь `assemble`. `cut_dir` — папка `harness cut`; `out` — путь `reel.mp4` (по умолчанию в ней)."""
     req = req or request.Request()
+    cut_dir = cut_dir.resolve()  # пути в `timeline.json` — полные
     rough = cut_dir / "rough.mp4"
     words_path = cut_dir / "words.cut.json"
     if not rough.is_file() or not words_path.is_file():
@@ -641,32 +674,26 @@ def run_assemble(
     work = Path(tempfile.mkdtemp(prefix="assemble-", dir=work_root))
     try:
         video, frame_note = fit_frame(paths, rough, req, work)
-        public = work / "public"
-        public.mkdir()
-        transcribe.link_or_copy(video, public / "video.mp4")
         music = None
         if req.music is not None:
             if not req.music.is_file():
                 raise AssembleError(f"музыка {req.music} не найдена")
-            transcribe.link_or_copy(req.music, public / f"music{req.music.suffix}")
             keyframes = duck_keyframes(speech_intervals(spoken), info["duration_s"])
-            music = {"src": f"music{req.music.suffix}", "gain": music_gain(keyframes)}
-        props = {
-            "videoSrc": "video.mp4",
-            "durationInFrames": total,
-            "groups": groups,
-            "hook": hook,
-            "music": music,
-        }
-        rendered = work / "render.mp4"
-        render(paths, props, public, rendered, work)
-        leveled: list[str] = []
-        if probe.probe(paths, rendered)["has_audio"]:
-            source, leveled = level_speech(paths, rendered, work)
-            passes, _ = normalize_measured(paths, source, reel, tolerances["loudness"])
-        else:
-            passes = 0
-            shutil.copyfile(rendered, reel)
+            music = (req.music.resolve(), music_gain(keyframes))
+        # 1. таймлайн
+        clips = timeline.source_clips(cut_dir, total)
+        in_clips = sum(b - a for _, a, b in clips)
+        timeline_note = (
+            None if in_clips == total else f"в клипах {in_clips} кадров, в rough.mp4 {total}"
+        )
+        doc_timeline = timeline.build(
+            fps=fps, width=FRAME_W, height=FRAME_H, total_frames=total, base=rough,
+            clips=clips, groups=groups, hook=hook, music=music,
+        )  # fmt: skip
+        timeline_path = reel.parent / timeline.FILE_NAME
+        timeline.save(doc_timeline, timeline_path)
+        # 2. props из таймлайна, 3. рендер и громкость
+        passes, leveled = render_timeline(paths, doc_timeline, video, work, reel, tolerances)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -697,6 +724,8 @@ def run_assemble(
     res = {
         "reel": str(reel),
         "captions": str(captions_path),
+        "timeline": str(timeline_path),
+        "timeline_note": timeline_note,
         "width": final["width"],
         "height": final["height"],
         "fps": final["fps"],

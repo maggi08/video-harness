@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from harness import cli, config, probe, qa, reel, request, transcribe
+from harness import cli, config, probe, qa, reel, request, timeline, transcribe
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_cut import OUT, _doc, needs_media
@@ -167,6 +167,19 @@ def test_ac_7_2_run_gives_draft_sheet_and_three_section_report_without_final(pas
     assert status["transcribe_commit"] == "0123456789abcdef"
     assert "Профиль 123 рилсов" in (v1 / "style.md").read_text(encoding="utf-8")
     assert "Вдохновись, но не копируй" in (v1 / "style.md").read_text(encoding="utf-8")
+
+
+@needs_media
+def test_ac_1_3_timeline_of_the_version_matches_cutlist_rough_and_draft(passed):
+    v1 = passed["folder"] / "out" / "v1"
+    doc = timeline.load(v1 / "timeline.json")
+    cutlist = json.loads((v1 / "cutlist.json").read_text(encoding="utf-8"))
+    assert [{"start": c["in"], "end": c["out"]} for c in doc["clips"]] == cutlist["keep"]
+    assert [[c["inFrame"], c["outFrame"]] for c in doc["clips"]] == cutlist["keep_frames"]
+    total = sum(c["outFrame"] - c["inFrame"] for c in doc["clips"])
+    assert total == doc["durationFrames"]
+    for video in (passed["folder"] / "work" / "cut" / "rough.mp4", v1 / "draft.mp4"):
+        assert round(probe.probe(PATHS, video)["video_duration_s"] * 30) == total, video.name
 
 
 @needs_media
