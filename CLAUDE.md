@@ -17,7 +17,7 @@
 | `config/` | `paths.yaml` (пути и версии инструментов), `tolerances.yaml` (допуски приёмки), `cut.yaml` (пороги нарезки; меняются только через `--set`) |
 | `templates/` | `request.md` — шаблон заявки, его копирует `reel run` |
 | `profiles/` | `insta-saves/` — профиль 123 рилсов (`profile.json`, `profile.md`): ориентир, когда образцов нет |
-| `remotion/` | Remotion 4.0.548 (версия закреплена, без `^`): композиция 1080×1920, 30 fps |
+| `remotion/` | Remotion 4.0.549 (версия закреплена, без `^`): композиция 1080×1920, 30 fps |
 | `skills/` | скиллы плагина |
 | `tests/` | pytest; `tests/fixtures/make_fixtures.py` строит синтетические ролики и `fixtures.json` |
 | `runs/` | прогоны на настоящих записях (в `.gitignore`) |
