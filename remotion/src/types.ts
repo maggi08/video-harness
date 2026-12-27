@@ -62,6 +62,57 @@ export type Insert = {
   /** Полосы маркера в долях картинки. */
   markers?: { left: number; top: number; width: number; height: number }[];
   blend?: "multiply" | "screen";
+  /** Скриншот под титром: выше этой строки кадра (px) страница не видна. */
+  clipTop?: number;
+};
+
+/** Плашка рядом с головой: строки и место посчитаны в Python. */
+export type PlateCard = {
+  type: "plate";
+  startFrame: number;
+  endFrame: number;
+  lines: string[];
+  fontSize: number;
+  lineHeight: number;
+  top: number;
+  height: number;
+  padX: number;
+};
+
+/** Крупная цифра на весь экран поверх размытого кадра. */
+export type DigitCard = {
+  type: "digit";
+  startFrame: number;
+  endFrame: number;
+  prefix: string;
+  /** Значение из файла буква в букву. */
+  number: string;
+  suffix: string;
+  /** Единица словом — отдельной строкой под числом; пусто — её нет. */
+  unit: string;
+  unitSize: number;
+  /** Что стоит вместо числа на первых кадрах (счёт). */
+  steps: string[];
+  fontSize: number;
+  affixSize: number;
+  numberHeight: number;
+  gap: number;
+  captionLines: string[];
+  captionSize: number;
+  lineHeight: number;
+  top: number;
+};
+
+export type Card = PlateCard | DigitCard;
+
+/** Звук появления вставки. */
+export type Sound = {
+  startFrame: number;
+  durationFrames: number;
+  /** Имя файла в public-папке рендера. */
+  src: string;
+  /** Множитель амплитуды: Python считает от громкости голоса. */
+  gain: number;
 };
 
 export type TalkingHeadProps = {
@@ -73,4 +124,6 @@ export type TalkingHeadProps = {
   /** Только в режиме «динамика». */
   zooms?: Shot[];
   inserts?: Insert[];
+  cards?: Card[];
+  sounds?: Sound[];
 };

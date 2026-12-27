@@ -1,5 +1,6 @@
 import React from "react";
 import { OffthreadVideo, staticFile, useCurrentFrame } from "remotion";
+import type { Theme } from "./theme";
 import type { Shot } from "./types";
 
 // Базовая картинка ролика с наездами. Преобразование то же, что в `harness/zoom.py`: точка p
@@ -26,18 +27,27 @@ const transformAt = (shots: Shot[], frame: number) => {
   return target.map((value, i) => start[i] + (value - start[i]) * eased);
 };
 
-export const BaseVideo: React.FC<{ src: string; zooms?: Shot[] }> = ({
-  src,
-  zooms,
-}) => {
+export const BaseVideo: React.FC<{
+  src: string;
+  zooms?: Shot[];
+  /** Отрезки, где кадр — только фон под крупной цифрой: размыт и затемнён, без наезда. */
+  dimmed?: { startFrame: number; endFrame: number }[];
+  theme: Theme;
+}> = ({ src, zooms, dimmed, theme }) => {
   const frame = useCurrentFrame();
+  const backdrop = dimmed?.some(
+    (span) => frame >= span.startFrame && frame < span.endFrame,
+  );
   const moved = zooms ? transformAt(zooms, frame) : null;
   const style: React.CSSProperties = {
     width: "100%",
     height: "100%",
     objectFit: "cover",
   };
-  if (moved) {
+  if (backdrop) {
+    style.filter = theme.digit.backdrop;
+    style.transform = `scale(${theme.digit.backdropScale})`;
+  } else if (moved) {
     const [scale, x, y] = moved;
     style.transformOrigin = "0 0";
     style.transform = `translate(${x}px, ${y}px) scale(${scale})`;

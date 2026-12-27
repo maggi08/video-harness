@@ -113,7 +113,7 @@ def test_ac_1_1_props_equal_v020_field_by_field(case, tmp_path, monkeypatch):
     assert saved["mode"] == "голова" and saved["fps"] == FPS
     words = [w for g in saved["layers"]["subtitles"] for w in g["words"]]
     assert all(w["start"] == round(w["startFrame"] / FPS, 4) for w in words)  # D2
-    assert [saved["layers"][n] for n in ("zooms", "inserts", *timeline.EMPTY_LAYERS)] == [[], [], [], []]
+    assert [saved["layers"][n] for n in timeline.LIST_LAYERS] == [[], [], [], []]
     # без cutlist.json — один клип: rough.mp4 целиком
     assert [(c["inFrame"], c["outFrame"]) for c in saved["clips"]] == [(0, EXPECTED["frames"])]
 

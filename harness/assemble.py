@@ -19,6 +19,7 @@ from typing import Any
 
 from harness import (
     audio,
+    cards,
     config,
     ffskill,
     inserts,
@@ -27,6 +28,7 @@ from harness import (
     probe,
     qa,
     request,
+    sounds,
     timeline,
     transcribe,
     vision,
@@ -56,7 +58,7 @@ BOX_SHARE = 0.4  # доля высоты безопасной зоны под т
 DESCENT_EM = 0.25  # хвосты букв и запятая ниже базовой линии (р у д щ ү ң қ ғ), доля кегля
 ACCENT_EM = 0.06  # знаки над заглавными (Й, Ё, казахские Ә Ө Ү Ұ Қ Ғ Ң Һ І) выше строки, доля кегля
 OCR_PAD_EM = 0.12  # поле рамки OCR вокруг глифов, доля кегля
-SHADOW_PX = 11  # тень текста в `TalkingHead.tsx`: смещение 3 px и размытие 8 px
+SHADOW_PX = 11  # тень текста (`outline` в `remotion/src/theme.ts`): смещение 3 px и размытие 8 px
 GAP_SAFETY_PX = 12  # запас сверх расчёта
 RAMP_S = 0.15
 DUCK_DB = 15.0  # D1
@@ -486,33 +488,50 @@ def over_inserts(
     groups: list[dict[str, Any]],
     placed: list[dict[str, Any]],
     spans: list[tuple[int, int]],
+    plates: list[tuple[int, int]] | None = None,
+    layer: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """D10д: над вставкой головы не видно — там группы `groups` стоят внизу зоны, как разложены;
-    вне вставок — как их поставил `place_captions` (`placed`). Группа, которую край вставки режет,
-    делится по этому кадру; слова остаются в обеих частях."""
-    if not spans:
+    """D10д: над вставкой (`spans`) головы не видно — там группы `groups` стоят внизу зоны, как
+    разложены; вне вставок — как их поставил `place_captions` (`placed`). Пока на экране плашка
+    (`plates`), субтитров нет (D10а). Группа, которую край режет, делится по этому кадру; слова
+    остаются в обеих частях. `layer` — вставки из файлов: по ним видно, где под подписью плашка
+    (`plate_captions`)."""
+    plates = plates or []
+    if not spans and not plates:
         return placed
     end = max((g["endFrame"] for g in groups), default=0)
-    free = timeline.free_spans(spans, end)
-    # D10д: край отрезает от группы кусок в несколько кадров — он мелькнул бы на другом месте
-    short: list[tuple[int, int]] = []
-    for g in groups:
-        parts = [(max(g["startFrame"], a), min(g["endFrame"], b)) for a, b in [*free, *spans]]
-        parts = [(a, b) for a, b in parts if a < b]
-        if len(parts) > 1:
-            longest = max(parts, key=lambda p: p[1] - p[0])
-            short += [p for p in parts if p[1] - p[0] < MIN_PIECE_FRAMES and p != longest]
+    free = timeline.free_spans(sorted([*spans, *plates]), end)
 
-    def pieces(group: dict[str, Any], windows: list[tuple[int, int]]) -> list[dict[str, Any]]:
-        cut = [(max(group["startFrame"], a), min(group["endFrame"], b)) for a, b in windows]
-        return [
-            {**group, "startFrame": a, "endFrame": b}
-            for a, b in cut
-            if a < b and not any(x <= a and b <= y for x, y in short)
-        ]
+    def clip(item: dict[str, Any], windows: list[tuple[int, int]]) -> list[dict[str, Any]]:
+        parts = [(max(item["startFrame"], a), min(item["endFrame"], b)) for a, b in windows]
+        return [{**item, "startFrame": a, "endFrame": b} for a, b in parts if a < b]
 
-    out = [p for g in placed for p in pieces(g, free)]
-    out += [{**p, "place": placement.BOTTOM} for g in groups for p in pieces(g, spans)]
+    def spot(piece: dict[str, Any]) -> tuple[Any, ...]:
+        backed = "plate" in plate_captions([piece], layer or [])[0]
+        return piece.get("place"), piece["bottomPx"], backed
+
+    out: list[dict[str, Any]] = []
+    for group in groups:
+        own = [p for g in placed if g["words"] is group["words"] for p in clip(g, free)]
+        own += [{**p, "place": placement.BOTTOM} for p in clip(group, spans)]
+        pieces: list[dict[str, Any]] = []
+        for piece in sorted(own, key=lambda p: p["startFrame"]):
+            last = pieces[-1] if pieces else None
+            # по обе стороны края подпись стоит на одном месте: это один кусок, а не два
+            if last and last["endFrame"] == piece["startFrame"] and spot(last) == spot(piece):
+                pieces[-1] = {**last, "endFrame": piece["endFrame"]}
+            else:
+                pieces.append(piece)
+        # D10д: край отрезает от группы кусок в несколько кадров — он мелькнул бы. Самый длинный
+        # остаётся, кроме обрезка у плашки: там субтитров всё равно нет
+        hidden = any(group["startFrame"] < b and group["endFrame"] > a for a, b in plates)
+        if len(pieces) > 1 or hidden:
+            longest = None if hidden else max(pieces, key=lambda p: p["endFrame"] - p["startFrame"])
+            pieces = [
+                p for p in pieces
+                if p["endFrame"] - p["startFrame"] >= MIN_PIECE_FRAMES or p is longest
+            ]  # fmt: skip
+        out += pieces
     return sorted(out, key=lambda g: g["startFrame"])
 
 
@@ -521,17 +540,19 @@ def places_under_inserts(
     hidden: list[tuple[int, int]],
     spans: list[tuple[int, int]],
     total: int,
+    plates: list[tuple[int, int]] | None = None,
 ) -> tuple[list[placement.Place], list[tuple[int, int]]]:
-    """Места и скрытые отрезки для отчёта и таймлайна: под вставкой субтитры внизу зоны и видны."""
-    if not spans:
+    """Места и скрытые отрезки для отчёта и таймлайна: под вставкой и цифрой субтитры внизу зоны и
+    видны (`OVER_INSERT`), под плашкой (`plates`) их нет — ни места, ни строки «скрыты под титром»."""
+    if not spans and not plates:
         return places, hidden
-    free = timeline.free_spans(spans, total)
+    free = timeline.free_spans(sorted([*spans, *(plates or [])]), total)
 
     def clip(start: int, end: int) -> list[tuple[int, int]]:
         return [(max(start, a), min(end, b)) for a, b in free if max(start, a) < min(end, b)]
 
     cut = [placement.Place(a, b, p.name, p.covers) for p in places for a, b in clip(p.start, p.end)]
-    cut += [placement.Place(a, b, placement.BOTTOM, False) for a, b in spans]
+    cut += [placement.Place(a, b, placement.OVER_INSERT, False) for a, b in spans]
     out: list[placement.Place] = []
     for p in sorted(cut, key=lambda p: p.start):
         if out and (out[-1].end, out[-1].name, out[-1].covers) == (p.start, p.name, p.covers):
@@ -596,16 +617,19 @@ def zoom_points(
     segments: list[tuple[int, int]],
     spoken: list[dict[str, Any]],
     spans: list[tuple[int, int]] | None = None,
+    plates: list[tuple[int, int]] | None = None,
 ) -> list[int]:
-    """Кадры смены крупности: по склейкам, фразам и словам. `spans` — вставки: внутри них крупность
-    не меняется, отрезки между ними планируются порознь, а конец вставки — тоже смена плана."""
+    """Кадры смены крупности: по склейкам, фразам и словам. `spans` — вставки, `plates` — плашки:
+    внутри них крупность не меняется, отрезки между ними планируются порознь, а конец вставки и оба
+    края плашки (на ней общий план) — тоже смена плана."""
     starts = [round(w["start"] * fps) for w in spoken]
     phrases = [
         round(w["start"] * fps) for prev, w in itertools.pairwise(spoken) if starts_phrase(prev, w)
     ]
     cuts = [a for a, _ in segments[1:]]
-    out = {b for _, b in spans or [] if b < total}
-    for a, b in timeline.free_spans(spans or [], total):
+    blocked = sorted([*(spans or []), *(plates or [])])
+    out = {b for _, b in blocked if b < total} | {a for a, _ in plates or [] if a > 0}
+    for a, b in timeline.free_spans(blocked, total):
         inner = [[n - a for n in frames if a < n < b] for frames in (cuts, starts, phrases)]
         out.update(
             a + n
@@ -626,16 +650,17 @@ def plan_zooms(
     faces: list[dict[str, Any]],
     places: list[placement.Place],
     spans: list[tuple[int, int]] | None = None,
+    plates: list[tuple[int, int]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Планы крупности ролика и строки отчёта о них."""
     limits = tolerances["dynamics"]
     cuts = [a for a, _ in segments[1:]]
-    points = zoom_points(tolerances, fps, total, segments, spoken, spans)
-    ends = [b for _, b in spans or []]
+    points = zoom_points(tolerances, fps, total, segments, spoken, spans, plates)
+    ends = [b for _, b in [*(spans or []), *(plates or [])]]
     crowded: list[int] = []
     shots, stuck = zoom.plan(
         total, points, [*cuts, *ends], faces, places, float(tolerances["face"]["headroom"]),
-        float(limits["max_scale"]), float(limits["min_scale_step"]), crowded,
+        float(limits["max_scale"]), float(limits["min_scale_step"]), crowded, plates,
     )  # fmt: skip
     changes = [f"{b['startFrame'] / fps:.2f} с → {b['scale']:g}" for a, b in itertools.pairwise(shots)
                if a["scale"] != b["scale"]]  # fmt: skip
@@ -681,6 +706,94 @@ def place_inserts(
         items, words, fps, total, cuts, round(zoom.MIN_GAP_S * fps),
         float(tolerances["dynamics"]["max_static_s"]),
     )  # fmt: skip
+
+
+# --- плашки, цифры и звуки («динамика») ----------------------------------------------------------
+
+
+def card_layer(
+    planned: list[inserts.Placed],
+    faces: list[dict[str, Any]],
+    hook: dict[str, Any] | None,
+    tolerances: dict[str, Any],
+    fps: int,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Слой `cards` таймлайна и строки отчёта. `faces` — лица на базовой картинке (плашка идёт на
+    общем плане, поэтому наезды их не сдвигают), `hook` — титр после раскладки."""
+    zone = tolerances["safe_zone"]
+    zone_top, zone_bottom = (float(zone[k]) * FRAME_H for k in ("top", "bottom"))
+    face = tolerances["face"]
+    captions_top = placement.block_top(
+        caption_bottom_px(CAPTION_SIZE, zone["bottom"]), CAPTION_SIZE, 1
+    )
+    out, notes = [], []
+    for p in planned:
+        item = p.insert
+        if item.kind in inserts.MEDIA:
+            continue
+        under = hook is not None and p.start < hook["endFrame"]
+        title = _hook_box(hook, zone["top"]) if hook and under else None
+        when = qa.span(p.start / fps, p.end / fps)
+        if item.kind == inserts.PLATE:
+            assert item.text is not None
+            seen = [f for f in faces if p.start <= f["frame"] < p.end]
+            drawn, where, covers = cards.plate_layout(
+                item.text, seen, title, zone_top, zone_bottom,
+                float(face["headroom"]), float(face["forehead"]),
+            )  # fmt: skip
+            text = item.text
+            notes.append(f"Плашка {code_span(text, 60)}, {when}: {where}")
+            if covers:
+                notes.append(
+                    f"Плашка {code_span(text, 60)} не помещается ни под подбородком, ни над головой и "
+                    "закрывает лицо: сократите текст или снимите чуть дальше"
+                )
+        else:
+            assert item.value is not None
+            top = zone_top + cards.PLATE_GAP_PX
+            if title:
+                top = max(top, title[1] + placement.MARGIN_PX + cards.PLATE_GAP_PX)
+            drawn = cards.digit_layout(
+                item.value, item.caption, p.end - p.start, fps, top,
+                captions_top - cards.PLATE_GAP_PX,
+            )  # fmt: skip
+            text = " ".join(x for x in (item.value, item.caption) if x)
+            notes.append(f"Цифра {code_span(item.value, 40)}, {when}")
+        out.append(
+            {"startFrame": p.start, "endFrame": p.end, "kind": item.kind, "phrase": item.phrase,
+             "text": text, **drawn}
+        )  # fmt: skip
+    return out, notes
+
+
+def sound_layer(
+    paths: dict[str, Any],
+    planned: list[inserts.Placed],
+    card_items: list[dict[str, Any]],
+    rough: Path,
+    has_audio: bool,
+    fps: int,
+    total: int,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Звуки появления: по одному на вставку, с кадра появления; тиканье — пока идёт счёт."""
+    if not planned:
+        return [], []
+    voice = audio.loudness(paths, rough)["lufs"] if has_audio else None
+    if voice is None:
+        return [], ["Звуков появления нет: громкость голоса не измерить"]
+    # тиканье — пока число меняется: маленькое доходит до значения раньше конца счёта (торможение и
+    # округление); ноль кадров — число не менялось, звука нет
+    steps = {
+        c["startFrame"]: next((i for i, s in enumerate(c["steps"]) if s == c["number"]), len(c["steps"]))
+        for c in card_items
+        if c["kind"] == inserts.DIGIT
+    }
+    out = sounds.layer(
+        [(p.insert.kind, p.start, steps.get(p.start)) for p in planned], fps, total, voice
+    )
+    return out, [
+        f"Звуки появления: {len(out)}, на {sounds.BELOW_VOICE_DB:g} дБ тише голоса ({voice:g} LUFS)"
+    ]
 
 
 # --- музыка ------------------------------------------------------------------------------------
@@ -985,6 +1098,8 @@ def render_timeline(
     transcribe.link_or_copy(video, public / props["videoSrc"])
     for n, item in enumerate(doc["layers"]["inserts"]):
         transcribe.link_or_copy(Path(item["file"]), public / timeline.insert_name(n, item))
+    for name, file in {timeline.sound_name(x): x["file"] for x in doc["layers"]["sounds"]}.items():
+        transcribe.link_or_copy(Path(file), public / name)
     if props["music"] is not None:
         transcribe.link_or_copy(Path(doc["layers"]["music"]["file"]), public / props["music"]["src"])
     rendered = work / "render.mp4"
@@ -1068,7 +1183,10 @@ def run_assemble(
             insert_notes += [f"Вставка не поставлена: {x}" for x in lost]
     if req.mode == request.MODE_DYNAMIC and not planned and not lost:
         insert_notes.append("Вставок нет")
-    spans = [(p.start, p.end) for p in planned]
+    media = [p for p in planned if p.insert.kind in inserts.MEDIA]
+    plates = [(p.start, p.end) for p in planned if p.insert.kind == inserts.PLATE]
+    # где головы не видно: вставки из файлов и крупные цифры
+    spans = [(p.start, p.end) for p in planned if p.insert.kind != inserts.PLATE]
 
     work = Path(tempfile.mkdtemp(prefix="assemble-", dir=work_root))
     try:
@@ -1083,8 +1201,9 @@ def run_assemble(
             caption_bottom_px(CAPTION_SIZE, zone["bottom"]), CAPTION_SIZE, 1
         )
         insert_layer, made = inserts.layer(
-            paths, planned, cache_dir or cut_dir / "inserts-cache", work, fps, max_s,
+            paths, media, cache_dir or cut_dir / "inserts-cache", work, fps, max_s,
             zone["top"], captions_top,
+            (hook["endFrame"], _hook_box(hook, zone["top"])[1]) if hook else None,
         )  # fmt: skip
         insert_notes += made
         # 1. лицо на кадрах базовой картинки и место текста
@@ -1092,12 +1211,13 @@ def run_assemble(
         usual = vision.sample_numbers(
             total,
             max(1, round(fps / float(face["samples_per_second"]))),
-            [n for a, b in segments for n in (a, b - 1)] + [n for a, b in spans for n in (a - 1, b)],
+            [n for a, b in segments for n in (a, b - 1)] + [n for a, b in spans for n in (a - 1, b)]
+            + [n for a, b in plates for n in (*range(a, b, HOOK_SAMPLE_STEP * 2), a - 1, b - 1, b)],
         )
         dense = range(0, hook["endFrame"] if hook else 0, HOOK_SAMPLE_STEP)
         edges: list[int] = []
         if req.mode == request.MODE_DYNAMIC:
-            points = zoom_points(tolerances, fps, total, segments, spoken, spans)
+            points = zoom_points(tolerances, fps, total, segments, spoken, spans, plates)
             edges = zoom.edge_numbers(points, total)
         numbers = sorted({*usual, *dense, *edges})
         faces, status, reason = [], "ok", None
@@ -1111,7 +1231,8 @@ def run_assemble(
 
         def lay_out(seen: list[dict[str, Any]]) -> tuple[Any, ...]:
             """Титр и субтитры мимо лиц `seen`: (титр, заметки о нём, группы, места, скрытое). Под
-            вставкой лица не видно: те кадры не в счёт."""
+            вставкой лица не видно: те кадры не в счёт; под плашкой субтитров нет, её кадры
+            спрашиваются только для титра."""
             visible = [f for f in seen if not timeline.covered(spans, f["frame"])]
             title, fit = dict(hook) if hook else None, []
             if title:
@@ -1124,9 +1245,11 @@ def run_assemble(
                 if hair and (note := shrink_hook(title, zone["top"], hair, brow, sampled)):
                     fit.append(f"титр: {note}")
             placed_groups, places, hidden = place_captions(
-                groups, title, visible, segments, zone, headroom, forehead
-            )
-            return title, fit, over_inserts(groups, placed_groups, spans), places, hidden
+                groups, title, [f for f in visible if not timeline.covered(plates, f["frame"])],
+                segments, zone, headroom, forehead,
+            )  # fmt: skip
+            shown = over_inserts(groups, placed_groups, spans, plates, insert_layer)
+            return title, fit, shown, places, hidden
 
         shots, mode_notes, seen = [], [], faces
         if req.mode == request.MODE_DYNAMIC and status == "failed":
@@ -1137,12 +1260,21 @@ def run_assemble(
             shots, mode_notes = plan_zooms(
                 tolerances, fps, total, segments, spoken,
                 [f for f in faces if not timeline.covered(spans, f["frame"])], lay_out(faces)[3], spans,
+                plates,
             )  # fmt: skip
             seen = zoom.zoomed_faces(faces, shots)
         hook, fit, shown, places, hidden = lay_out(seen)
         notes += fit
         shown = plate_captions(shown, insert_layer)
-        places, hidden = places_under_inserts(places, hidden, spans, total)
+        places, hidden = places_under_inserts(places, hidden, spans, total, plates)
+        card_items, card_notes = card_layer(planned, faces, hook, tolerances, fps)
+        sound_items: list[dict[str, Any]] = []
+        sound_notes: list[str] = []
+        if req.sounds_on:
+            sound_items, sound_notes = sound_layer(
+                paths, planned, card_items, rough, info["has_audio"], fps, total
+            )
+        insert_notes += card_notes + sound_notes
         # 2. таймлайн
         in_clips = sum(b - a for _, a, b in clips)
         timeline_note = (
@@ -1151,7 +1283,7 @@ def run_assemble(
         doc_timeline = timeline.build(
             fps=fps, width=FRAME_W, height=FRAME_H, total_frames=total, base=rough, crop=crop,
             clips=clips, groups=shown, hook=hook, music=music, mode=req.mode, zooms=shots,
-            inserts=insert_layer, lost=lost,
+            inserts=insert_layer, lost=lost, cards=card_items, sounds=sound_items,
             face={
                 "status": status, "reason": reason, "headroom": headroom, "forehead": forehead,
                 "frames": [
@@ -1198,6 +1330,19 @@ def run_assemble(
         ),
         # где головы не видно (`qa`: лицо там не проверяется, чужой текст — на вставке)
         **({"inserts": [{"start": a / fps, "end": b / fps} for a, b in spans]} if spans else {}),
+        # плашки и цифры: тоже наш текст, нарисованный в ролике
+        **(
+            {
+                "cards": [
+                    {"kind": c["kind"], "start": round(c["startFrame"] / fps, 3),
+                     "end": round(c["endFrame"] / fps, 3), "text": c["text"],
+                     "box": [round(y / FRAME_H, 4) for y in c["box"]]}
+                    for c in card_items
+                ]
+            }
+            if card_items
+            else {}
+        ),
     }
     captions_path = reel.parent / "captions.json"
     captions_path.write_text(json.dumps(captions, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")

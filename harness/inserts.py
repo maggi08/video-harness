@@ -1,4 +1,4 @@
-"""`inserts.yaml`: перебивки и скриншоты поверх говорящей головы (режим «динамика»).
+"""`inserts.yaml`: перебивки, скриншоты, плашки и крупные цифры (режим «динамика»).
 
 Файл пишет агент, правит владелец: что и где показать, харнес не выдумывает (D9). Место вставки —
 фраза из речи, а не секунды (D10): смена нарезки его не ломает. Голос идёт дальше, свой звук
@@ -17,20 +17,43 @@ import json
 import math
 import subprocess
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from harness import audio, ingest, measure, placement, probe, qa, request, transcribe, vision
+from harness import (
+    audio,
+    cards,
+    ingest,
+    measure,
+    placement,
+    probe,
+    qa,
+    request,
+    timeline,
+    transcribe,
+    vision,
+)
 from harness.text import code_span, display_name
 
 FILE_NAME = "inserts.yaml"
 BROLL = "перебивка"
 SCREENSHOT = "скриншот"
-KINDS = (BROLL, SCREENSHOT)
-FIELDS = ("вид", "фраза", "номер", "файл", "длительность", "маркер")
+PLATE = timeline.PLATE
+DIGIT = timeline.DIGIT
+# свои поля каждого вида; остальные — общие
+KIND_FIELDS = {
+    BROLL: ("файл",),
+    SCREENSHOT: ("файл", "маркер"),
+    PLATE: ("текст",),
+    DIGIT: ("значение", "подпись"),
+}
+KINDS = tuple(KIND_FIELDS)
+MEDIA = (BROLL, SCREENSHOT)  # вставки из файла
+COMMON_FIELDS = ("вид", "фраза", "номер", "длительность")
+FIELDS = (*COMMON_FIELDS, "файл", "маркер", "текст", "значение", "подпись")
 MIN_S = 1.0  # D10в; верхняя граница — `dynamics.max_static_s` из допусков
 DEFAULT_S = 2.5
 VIDEO_SUFFIXES = (".mp4", ".mov", ".m4v", ".mkv", ".webm")
@@ -42,10 +65,13 @@ PHRASE_MATCH = 0.8  # похожесть фразы и слов речи (бук
 WORD_MATCH = 0.6  # первое и последнее слово окна похожи на первое и последнее слово фразы
 MARKER_MATCH = 0.75  # то же для слов маркера: Vision путает буквы чаще, чем Whisper
 ZOOM_END = 1.06  # D10е: наезд на скриншот за время вставки
-SHOT_MAX = (2160, 4096)  # скриншот крупнее уменьшается: больше кадру 1080 не нужно
+# скриншот шире уменьшается: больше кадру 1080 не нужно. Высота почти не ограничена — страницу
+# выше `SHOT_ASPECT` ширин вырезают вокруг маркера (`_window`), а не растягивают из уменьшенной
+SHOT_MAX = (2160, 16000)
+SHOT_ASPECT = 4
 PLATE_CLEARANCE_PX = 40  # маркер высокого скриншота — не ниже этого над субтитрами: там их плашка
 DARK = 0.45  # средняя яркость под маркером ниже — страница тёмная, полоса осветляет
-CONVERT_VERSION = 1  # часть ключа кэша: поменялось приведение — копии делаются заново
+CONVERT_VERSION = 2  # часть ключа кэша: поменялось приведение — копии делаются заново
 TIMEOUT_S = 900
 
 TEMPLATE = """\
@@ -63,6 +89,13 @@ TEMPLATE = """\
 #   файл: inserts/page.png
 #   длительность: 3
 #   маркер: слова на скриншоте, которые подсветить
+# - вид: плашка             # короткий текст рядом с головой, на общем плане без субтитров
+#   фраза: ещё слова
+#   текст: Без телефона
+# - вид: цифра              # крупная цифра на весь экран, счёт от нуля до значения
+#   фраза: и ещё слова
+#   значение: "1 250"       # в кавычках: «5 трлн $», «99,9 %»
+#   подпись: шагов в день   # необязательно
 """
 
 
@@ -85,6 +118,14 @@ class _UniqueKeyLoader(yaml.SafeLoader):
                     f"(строка {key.start_mark.line + 1}); у второй вставки должно быть «- » в начале"
                 )
             seen.add((key.tag, key.value))
+        # «значение» показывается буква в букву, а YAML читает «+5» как 5, «010» как 8, «1:30» как 90:
+        # берётся исходный текст
+        node.value = [
+            (k, yaml.ScalarNode("tag:yaml.org,2002:str", v.value, v.start_mark, v.end_mark, v.style))
+            if getattr(k, "value", None) == "значение" and v.tag == "tag:yaml.org,2002:int"
+            else (k, v)
+            for k, v in node.value
+        ]
         return super().construct_mapping(node, deep=deep)
 
 
@@ -94,11 +135,14 @@ class Insert:
     kind: str
     phrase: str
     occurrence: int | None
-    file: Path
+    file: Path | None  # у плашки и цифры файла нет
     duration_s: float
     marker: str | None
     video: bool
     source_s: float | None = None  # длина видео; у картинки None
+    text: str | None = None  # плашка
+    value: str | None = None  # цифра
+    caption: str | None = None  # подпись под цифрой
 
     @property
     def title(self) -> str:
@@ -170,7 +214,7 @@ def _entry(
         )
     kind = _text(entry, "вид")
     if kind not in KINDS:
-        raise InsertsError(f"вид «{display_name(kind or '', 40)}»: бывает {' и '.join(KINDS)}")
+        raise InsertsError(f"вид «{display_name(kind or '', 40)}»: бывает {', '.join(KINDS)}")
     phrase = _text(entry, "фраза")
     if not phrase or not measure.WORD_RE.findall(phrase):
         raise InsertsError("пусто поле «фраза»")
@@ -196,6 +240,10 @@ def _entry(
     marker = _text(entry, "маркер")
     if marker and kind != SCREENSHOT:
         raise InsertsError("«маркер» бывает только у скриншота")
+    if alien := [k for k in entry if k not in (*COMMON_FIELDS, *KIND_FIELDS[kind]) and entry[k] is not None]:
+        raise InsertsError(f"у вида «{kind}» нет поля «{alien[0]}»")
+    if kind not in MEDIA:
+        return _card(entry, Insert(n, kind, phrase, occurrence, None, duration, None, False))
     name = _text(entry, "файл")
     if not name:
         raise InsertsError("пусто поле «файл»")
@@ -221,6 +269,28 @@ def _entry(
     return Insert(
         n, kind, phrase, occurrence, file, duration, marker, suffix in VIDEO_SUFFIXES, length
     )
+
+
+def _card(entry: dict[str, Any], item: Insert) -> Insert:
+    """Плашка и цифра: текст проверяется на то, что он есть и входит в кадр."""
+    try:
+        if item.kind == PLATE:
+            if not (text := _text(entry, "текст")):
+                raise InsertsError("пусто поле «текст»")
+            text = " ".join(text.split())
+            cards.plate_fits(text)
+            return replace(item, text=text)
+        raw = entry.get("значение")
+        if raw is not None and not isinstance(raw, str):
+            raise InsertsError("«значение» возьмите в кавычки: так оно будет показано буква в букву")
+        if not (value := (raw or "").strip()):
+            raise InsertsError("пусто поле «значение»")
+        caption = _text(entry, "подпись")
+        caption = " ".join(caption.split()) if caption else None
+        cards.digit_fit(value, caption)
+        return replace(item, value=value, caption=caption)
+    except cards.CardError as exc:
+        raise InsertsError(str(exc)) from exc
 
 
 def load(paths: dict[str, Any], folder: Path, max_s: float) -> list[Insert]:
@@ -591,6 +661,35 @@ def _brightness(paths: dict[str, Any], image: Path, rect: dict[str, float], work
     return raw.read_bytes()[0] / 255
 
 
+def _window(
+    paths: dict[str, Any], image: Path, markers: list[dict[str, float]]
+) -> tuple[Path, list[dict[str, float]]]:
+    """Очень длинный снимок страницы вырезается вокруг маркера (без него — сверху): целиком его не
+    показать, а уменьшенная копия размыла бы буквы. Возвращает (файл, полосы в долях выреза)."""
+    width, height = image_size(paths, image)
+    keep = width * SHOT_ASPECT
+    if height <= keep:
+        return image, markers
+    top = 0
+    if markers:
+        first = min(m["top"] for m in markers)
+        last = max(m["top"] + m["height"] for m in markers)
+        top = round(min(max((first + last) / 2 * height - keep / 2, 0), height - keep))
+    dest = image.with_name(f"{image.stem}-{top}.png")
+    if not dest.is_file():
+        part = dest.with_name(f"part-{dest.name}")
+        cmd = [*audio.ffmpeg_cmd(paths), "-y", *_input(image), "-vf", f"crop=iw:{keep}:0:{top}",
+               "-frames:v", "1", "-update", "1", str(part)]  # fmt: skip
+        audio.run_ffmpeg(cmd, TIMEOUT_S, "вырез длинного скриншота")
+        part.replace(dest)
+    moved = [
+        {**m, "top": round((m["top"] * height - top) / keep, 4),
+         "height": round(m["height"] * height / keep, 4)}
+        for m in markers
+    ]  # fmt: skip
+    return dest, moved
+
+
 def layer(
     paths: dict[str, Any],
     placed: list[Placed],
@@ -600,11 +699,14 @@ def layer(
     max_s: float,
     zone_top: float,
     captions_top: float,
+    title: tuple[int, float] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """Слой `inserts` таймлайна и заметки отчёта."""
+    """Слой `inserts` таймлайна и заметки отчёта. `title` — (кадр, где титр гаснет, низ его рамки px):
+    скриншот под титром начинается ниже него."""
     out, notes = [], []
     for p in placed:
         item = p.insert
+        assert item.file is not None
         file = prepare(paths, item, cache, max_s)
         end = p.end
         media = "video" if item.video else "photo"
@@ -624,8 +726,7 @@ def layer(
                             f"«{display_name(loose[0], 60)}»"
                         )
                     if rects:
-                        dark = _brightness(paths, file, rects[0], work) < DARK
-                        extra["markers"], extra["blend"] = rects, "screen" if dark else "multiply"
+                        extra["markers"] = rects
                     else:
                         notes.append(
                             f"{item.title}: маркер {code_span(item.marker, 60)} на скриншоте не найден, "
@@ -633,8 +734,16 @@ def layer(
                         )
                 except vision.VisionError as exc:
                     notes.append(f"{item.title}: скриншот без маркера: {display_name(exc, 200)}")
+            file, extra["markers"] = _window(paths, file, extra["markers"])
+            if extra["markers"]:
+                dark = _brightness(paths, file, extra["markers"][0], work) < DARK
+                extra["blend"] = "screen" if dark else "multiply"
+            top_edge = zone_top
+            if title and p.start < title[0]:
+                top_edge = max(zone_top, (title[1] + placement.MARGIN_PX) / placement.FRAME_H)
+                extra["clipTop"] = round(top_edge * placement.FRAME_H, 1)
             extra["box"], origin = shot_box(
-                *image_size(paths, file), zone_top, captions_top, extra["markers"]
+                *image_size(paths, file), top_edge, captions_top, extra["markers"]
             )
             if origin != 0.5:
                 extra["zoomOrigin"] = origin

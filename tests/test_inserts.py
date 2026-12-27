@@ -117,10 +117,10 @@ def _cut_dir(folder: Path, seconds: int = 10, words=WORDS) -> Path:
     return cut_dir
 
 
-def _build(folder: Path, cut_dir: Path, monkeypatch=None, faces=None) -> dict:
+def _build(folder: Path, cut_dir: Path, monkeypatch=None, faces=None, head: str = DYNAMIC) -> dict:
     """`run_assemble` папки ролика `folder`; `faces` — подставные ответы Vision."""
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / "request.md").write_text(DYNAMIC, encoding="utf-8")
+    (folder / "request.md").write_text(head, encoding="utf-8")
     if monkeypatch is not None:
         monkeypatch.setattr(vision, "video_frames", faces or _seen((0, (0.35, 0.6))))
     res = assemble.run_assemble(
@@ -318,8 +318,8 @@ def test_captions_split_at_the_edges_and_stand_low_only_over_the_insert(tmp_path
     assert any(g["endFrame"] == a or g["startFrame"] == b for g in groups)
     assert res["captions_doc"]["inserts"] == [{"start": a / FPS, "end": b / FPS}]
     under = [x for x in res["doc"]["places"] if x["startFrame"] < b and x["endFrame"] > a]
-    assert [(x["startFrame"], x["endFrame"], x["place"]) for x in under] == [(a, b, "под подбородком")]
-    assert f"под подбородком, {qa.span(a / FPS, b / FPS)}" in res["report_text"]
+    assert [(x["startFrame"], x["endFrame"], x["place"]) for x in under] == [(a, b, "внизу, поверх вставки")]
+    assert f"внизу, поверх вставки, {qa.span(a / FPS, b / FPS)}" in res["report_text"]
 
 
 @needs_media
@@ -504,7 +504,8 @@ def rendered(tmp_path_factory):
          "маркер": "Қазақша мәтін"},
     )  # fmt: skip
     mp = pytest.MonkeyPatch()
-    with_inserts = _build(folder, cut_dir, mp)
+    # без звуков появления: AC-4.3 сравнивает голос с роликом без вставок
+    with_inserts = _build(folder, cut_dir, mp, head=DYNAMIC + "звуки: без\n")
     bare = _build(tmp / "bare", cut_dir, mp)
     mp.undo()
     return {"tmp": tmp, "cut": cut_dir, "with": with_inserts, "bare": bare}
@@ -661,7 +662,7 @@ def test_a_repeated_key_is_refused_instead_of_dropping_inserts(tmp_path, text, k
 
 
 @needs_media
-def test_the_uncommented_example_of_the_template_is_a_list_of_both_inserts(tmp_path):
+def test_the_uncommented_example_of_the_template_is_a_list_of_every_kind(tmp_path):
     text = inserts.TEMPLATE.format(max_s=MAX_S)
     assert _yaml(tmp_path, text) == []
     head, example = text.split("\nвставки:\n")
@@ -670,7 +671,7 @@ def test_the_uncommented_example_of_the_template_is_a_list_of_both_inserts(tmp_p
     for marker in ("# ", "#"):  # и с пробелом, и без
         body = "".join(line.removeprefix(marker) for line in example.splitlines(True))
         found = _yaml(tmp_path, f"{head}\nвставки:\n{body}")
-        assert [i.kind for i in found] == [inserts.BROLL, inserts.SCREENSHOT]
+        assert [i.kind for i in found] == list(inserts.KINDS)
 
 
 def _said(text: str) -> list[dict]:
@@ -753,7 +754,7 @@ def test_the_report_places_under_an_insert_are_low_and_not_hidden():
     got, hidden = assemble.places_under_inserts(places, [(0, 90)], [(60, 120)], 300)
     assert [(p.start, p.end, p.name, p.covers) for p in got] == [
         (0, 60, placement.TOP, False),
-        (60, 120, placement.BOTTOM, False),
+        (60, 120, placement.OVER_INSERT, False),
         (120, 300, placement.BOTTOM, True),
     ]
     assert hidden == [(0, 60)]

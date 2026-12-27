@@ -4,23 +4,28 @@
 кадрами базовой картинки (`rough.mp4`) при масштабе до и после смены: медленный наезд по соседним
 кадрам не виден. Край вставки — тем же сравнением: по одну сторону кадр ролика похож на базовую
 картинку, по другую нет; между двумя вставками, как и склейка, — скачком между соседними кадрами
-ролика. Строки с нашим
-текстом в сравнении не участвуют: смена субтитров сменой картинки не считается.
+ролика. Две плашки встык — скачком в строках их рамок, две цифры встык — скачком там, где стоит
+крупное число. Появление и уход одиночной
+плашки — отличием от базовой картинки в её строках. Строки с нашим
+текстом в остальных сравнениях не участвуют: смена субтитров сменой картинки не считается.
 """
 
 from __future__ import annotations
 
 import itertools
+import math
 import statistics
 import tempfile
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
-from harness import audio, placement, timeline, vision, zoom
+from harness import audio, cards, placement, timeline, vision, zoom
 
 GRID = (108, 192)  # сетка сравнения
 BASE_GRID = (270, 480)  # базовая картинка крупнее: из неё берётся увеличенный кадр
 TRIM = 0.02  # доля самых разных пикселей, не идущих в сравнение с базой (сжатие краёв, тень текста)
+PLATE_IN_FRAMES = 6  # за столько кадров плашка проявляется (`Cards.tsx`)
 NEIGHBOURS = 5  # кадров по обе стороны склейки: обычное движение, с которым сравнивается скачок
 READ_TIMEOUT_S = 600
 
@@ -101,20 +106,34 @@ def text_rows(doc: dict[str, Any], frames: tuple[int, ...]) -> set[int]:
             size = title["fontSize"]
             lines = placement.count_lines(title["text"], size)
             spans.append(placement.text_box(title["topPx"], size, lines))
+        spans += [tuple(c["box"]) for c in timeline.plates(doc) if c["startFrame"] <= n < c["endFrame"]]
     scale = GRID[1] / placement.FRAME_H
-    return {
-        row for a, b in spans for row in range(int(a * scale), int(b * scale) + 1) if 0 <= row < GRID[1]
-    }
+    return {row for a, b in spans for row in _rows(a * scale, b * scale)}
 
 
-def difference(a: bytes, b: bytes, skip: set[int], trim: float = 0.0) -> float:
-    """Средняя разница серых уровней вне строк `skip`; `trim` — доля самых разных пикселей долой."""
+def _rows(a: float, b: float) -> range:
+    return range(max(0, int(a)), min(GRID[1], int(b) + 1))
+
+
+def _box_rows(boxes: Iterable[Sequence[float]]) -> set[int]:
+    """Строки сетки под промежутками по высоте кадра, px."""
+    scale = GRID[1] / placement.FRAME_H
+    return {row for a, b in boxes for row in _rows(a * scale, b * scale)}
+
+
+def difference(
+    a: bytes, b: bytes, skip: set[int], trim: float = 0.0, cols: range | None = None
+) -> float:
+    """Средняя разница серых уровней вне строк `skip` в столбцах `cols` (без них — во всех); `trim` —
+    доля самых разных пикселей долой."""
     w = GRID[0]
+    cols = range(w) if cols is None else cols
     diffs: list[int] = []
     for row in range(GRID[1]):
         if row not in skip:
             at = row * w
-            diffs += [abs(p - q) for p, q in zip(a[at : at + w], b[at : at + w])]
+            span = slice(at + cols.start, at + cols.stop)
+            diffs += [abs(p - q) for p, q in zip(a[span], b[span])]
     if not diffs:
         return 0.0
     if trim:
@@ -137,12 +156,43 @@ def confirm(
     base = Path(doc["base"]["file"])
     if not base.is_file():
         raise MotionError(f"нет базовой картинки {base.name}: сравнивать смены не с чем")
-    spans = timeline.insert_spans(doc)
+    spans = timeline.hidden_spans(doc)
+    plates = timeline.plates(doc)
 
     def over_base(e: dict[str, Any]) -> bool:
         """Край вставки, по одну сторону которого голова."""
         before, after = (timeline.covered(spans, n) for n in (e["frame"] - 1, e["frame"]))
         return e["kind"] == timeline.INSERT and before != after
+
+    def swap_window(frame: int) -> tuple[set[int], range] | None:
+        """(строки, столбцы), где сравниваются две карты встык на кадре `frame`; не стык — None."""
+        all_cards = doc["layers"].get("cards") or []
+        closing = [c for c in all_cards if c["endFrame"] == frame]
+        opening = [c for c in all_cards if c["startFrame"] == frame]
+        if not (closing and opening):
+            return None
+        pair = closing + opening
+        if any(c["kind"] != timeline.DIGIT for c in pair):
+            return _box_rows(c["box"] for c in pair), range(GRID[0])
+        # фон у двух цифр один и тот же, а крупный знак — малая доля ширины кадра: по всей рамке
+        # смена числа тонет в неизменном фоне
+        width = max(
+            cards.text_width(c["number"], c["fontSize"])
+            + cards.text_width(c["prefix"] + c["suffix"], c["affixSize"])
+            for c in pair
+        )
+        half = min(width, placement.FRAME_W) / 2 * GRID[0] / placement.FRAME_W
+        rows = _box_rows((c["top"], c["top"] + c["numberHeight"]) for c in pair)
+        return rows, range(int(GRID[0] / 2 - half), math.ceil(GRID[0] / 2 + half))
+
+    def plate_pair(frame: int) -> tuple[dict[str, Any], int, int] | None:
+        """(плашка, кадр с ней, кадр без неё) у одиночного появления или ухода плашки."""
+        opening = [c for c in plates if c["startFrame"] == frame]
+        closing = [c for c in plates if c["endFrame"] == frame]
+        if opening:
+            card = opening[0]
+            return card, min(frame + PLATE_IN_FRAMES - 1, card["endFrame"] - 1), frame - 1
+        return closing[0], frame - 1, frame
 
     wanted: list[int] = []
     checked: list[int] = []
@@ -153,14 +203,26 @@ def confirm(
             checked += e["pair"]
         elif over_base(e):
             checked += (f - 1, f)
+        elif swap_window(f):
+            wanted += range(max(0, f - NEIGHBOURS - 1), f + 1)
+        elif e["kind"] == timeline.CARD and (pair := plate_pair(f)):
+            checked += pair[1:]
         else:
             wanted += range(max(0, f - NEIGHBOURS - 1), min(total, f + NEIGHBOURS + 1))
     work.mkdir(parents=True, exist_ok=True)
     ours = gray_frames(paths, reel, wanted + checked, GRID, work)
     theirs = gray_frames(paths, base, checked, BASE_GRID, work, doc["base"].get("crop"))
 
-    def jump(n: int) -> float:
-        return difference(ours[n - 1], ours[n], text_rows(doc, (n - 1, n)))
+    def jump(n: int, window: tuple[set[int], range] | None = None) -> float:
+        """Разница кадров `n - 1` и `n`: в окне `window` или по всему кадру, кроме нашего текста."""
+        if window is None:
+            return difference(ours[n - 1], ours[n], text_rows(doc, (n - 1, n)))
+        rows, cols = window
+        return difference(ours[n - 1], ours[n], set(range(GRID[1])) - rows, cols=cols)
+
+    def stands_out(value: float, around: list[float]) -> bool:
+        usual = statistics.median(around) if around else 0.0
+        return value >= limits["cut_diff"] and value >= limits["cut_ratio"] * usual
 
     for e in events:
         f = e["frame"]
@@ -173,6 +235,20 @@ def confirm(
                 far = difference(ours[n], warp(theirs[n], other), skip, TRIM)
                 seen &= near <= limits["match_max"] and near < limits["match_ratio"] * far
             e["seen"] = seen
+        elif not over_base(e) and (window := swap_window(f)):
+            # после стыка новая карта ещё проявляется и считает: с обычным движением сравнивается
+            # только то, что было до него
+            before = [jump(n, window) for n in range(max(1, f - NEIGHBOURS), f)]
+            e["seen"] = stands_out(jump(f, window), before)
+        elif e["kind"] == timeline.CARD and (pair := plate_pair(f)):
+            card, on, off = pair
+            scale = GRID[1] / placement.FRAME_H
+            outside = set(range(GRID[1])) - set(_rows(card["box"][0] * scale, card["box"][1] * scale))
+            near, far = (
+                difference(ours[n], warp(theirs[n], zoom.transform_at(shots, n)), skip, TRIM)
+                for n, skip in ((off, outside | text_rows(doc, (off,))), (on, outside))
+            )
+            e["seen"] = far >= limits["cut_diff"] and near < limits["match_ratio"] * far
         elif over_base(e):
             head, other = (f - 1, f) if timeline.covered(spans, f) else (f, f - 1)
             skip = text_rows(doc, (head, other))
@@ -191,10 +267,7 @@ def confirm(
                 for n in range(max(1, f - NEIGHBOURS), min(total, f + NEIGHBOURS + 1))
                 if n != f
             ]
-            value = jump(f)
-            e["seen"] = value >= limits["cut_diff"] and value >= limits["cut_ratio"] * (
-                statistics.median(around) if around else 0.0
-            )
+            e["seen"] = stands_out(jump(f), around)
     return events
 
 

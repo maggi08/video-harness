@@ -182,11 +182,12 @@ def plan(
     max_scale: float,
     min_step: float,
     crowded: list[int] | None = None,
+    flat: list[tuple[int, int]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[int]]:
     """Планы крупности по кадрам смены `points`: ([{"startFrame", "endFrame", "scale", "x", "y",
     "rampFrames"}], кадры смен, где сменить крупность не вышло). `places` — где стояли бы субтитры
     без наездов. В `crowded` попадают те из них, где одно главное лицо наезд бы позволило: мешает
-    второе."""
+    второе. Планы внутри `flat` (плашки) — общие, без наезда."""
     shots: list[dict[str, Any]] = []
     stuck: list[int] = []
     bounds = [0, *points, total]
@@ -206,8 +207,9 @@ def plan(
         cap = min(max_scale, _face_cap(union, y))
         if cap < 1 + min_step:  # наезд мельче смены не виден
             cap = 1.0
-        scale = min(CYCLE[n % len(CYCLE)], cap)
-        if n and abs(scale - previous) < min_step - 1e-9:
+        level = any(a <= start < b for a, b in flat or [])
+        scale = 1.0 if level else min(CYCLE[n % len(CYCLE)], cap)
+        if not level and n and abs(scale - previous) < min_step - 1e-9:
             scale = max((min(r, cap) for r in RUNGS), key=lambda r: abs(r - previous))
             if abs(scale - previous) < min_step - 1e-9:
                 stuck.append(start)
@@ -223,7 +225,7 @@ def plan(
                 "scale": round(scale, 3),
                 "x": round(x, 1),
                 "y": round(y, 1),
-                "rampFrames": 0 if not n or start in cuts else RAMP_FRAMES,
+                "rampFrames": 0 if not n or level or start in cuts else RAMP_FRAMES,
             }
         )
     return shots, stuck

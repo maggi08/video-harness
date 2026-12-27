@@ -15,7 +15,7 @@ from typing import Any
 
 FRAME_W = 1080
 FRAME_H = 1920
-LINE_HEIGHT = 1.15  # как в `TalkingHead.tsx`
+LINE_HEIGHT = 1.15  # как `lineHeight` в `remotion/src/theme.ts`
 SIDE_PX = 80  # поля текста слева и справа (как в `TalkingHead.tsx`)
 TEXT_WIDTH_PX = FRAME_W - 2 * SIDE_PX
 # Замер на черновике IMG_8388 v2 (кегль 84, блок с 1289 px): рамки Vision 1286…1408 px
@@ -24,6 +24,7 @@ TEXT_BELOW_EM = 0.27  # под низом блока: хвосты букв, з�
 MARGIN_PX = 8  # зазор: лицо на перекодированном ролике гуляет на несколько пикселей
 
 BOTTOM = "под подбородком"
+OVER_INSERT = "внизу, поверх вставки"  # головы не видно: то же место внизу зоны, другое имя
 TOP = "над головой"
 TOP_HAIR = "над головой, на волосах"  # та же высота, что `TOP`: задевает волосы, лоб открыт
 UNDER_TITLE = "под титром"
@@ -55,7 +56,7 @@ def closed_areas(frame: dict[str, Any], headroom: float) -> list[Area]:
 _WIDE = set("WMЖШЩЮЫФmwшщжюыфм@%")
 
 
-def _char_em(ch: str) -> float:
+def char_em(ch: str) -> float:
     """Ширина знака жирного шрифта в em — с запасом, чтобы строка не вылезла из поля."""
     if ch == " ":
         return 0.3
@@ -71,9 +72,9 @@ def _char_em(ch: str) -> float:
 def count_lines(text: str, size: float, width: float = TEXT_WIDTH_PX) -> int:
     """Число строк текста при переносе по словам; слово шире строки рвётся (`overflow-wrap`)."""
     lines, cur = 1, 0.0
-    space = _char_em(" ") * size
+    space = char_em(" ") * size
     for word in text.split():
-        w = sum(_char_em(c) for c in word) * size
+        w = sum(char_em(c) for c in word) * size
         if w > width:
             extra = math.ceil(w / width) - 1
             lines += extra + (1 if cur else 0)
