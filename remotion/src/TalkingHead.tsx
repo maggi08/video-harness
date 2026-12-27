@@ -11,7 +11,8 @@ import {
 import { BaseVideo } from "./BaseVideo";
 import { Cards } from "./Cards";
 import { Inserts } from "./Inserts";
-import { THEME, type Theme } from "./theme";
+import { Header } from "./Header";
+import { SIDE_PX, THEMES, type TextBox, type Theme } from "./theme";
 import type {
   CaptionGroup,
   Hook,
@@ -20,22 +21,38 @@ import type {
 } from "./types";
 
 // Кегль титра и групп субтитров приходит в props: Python вписывает текст в безопасную зону.
-const SIDE_PX = 80;
 const HOOK_FADE_FRAMES = 6;
 
 // Плашка под подписью на скриншоте: по строкам текста, поля — тенью, чтобы перенос не менялся.
-const captionPlate = (theme: Theme): React.CSSProperties => ({
-  backgroundColor: theme.captionPlate.color,
-  borderRadius: theme.captionPlate.radius,
-  boxShadow: `0 0 0 ${theme.captionPlate.spread}px ${theme.captionPlate.color}`,
+const captionPlate = (
+  plate: NonNullable<Theme["captionPlate"]>,
+): React.CSSProperties => ({
+  backgroundColor: plate.color,
+  borderRadius: plate.radius,
+  boxShadow: `0 0 0 ${plate.spread}px ${plate.color}`,
   boxDecorationBreak: "clone",
   WebkitBoxDecorationBreak: "clone",
 });
 
-const textBase = (theme: Theme): React.CSSProperties => ({
+// Плашка стиля — по строкам текста; поля в долях кегля (их знает `harness/styles.py`).
+const textBox = (box: TextBox): React.CSSProperties => ({
+  backgroundColor: box.color,
+  borderRadius: box.radius,
+  padding: `${box.padTopEm}em 0 ${box.padBottomEm}em`,
+  boxShadow: `0 0 0 ${box.spreadEm}em ${box.color}`,
+  boxDecorationBreak: "clone",
+  WebkitBoxDecorationBreak: "clone",
+});
+
+// Плашка входит в поля кадра: строка уже на её поле с каждой стороны (так же считает Python).
+const textBase = (
+  theme: Theme,
+  fontSize: number,
+  box?: TextBox,
+): React.CSSProperties => ({
   position: "absolute",
-  left: SIDE_PX,
-  right: SIDE_PX,
+  left: SIDE_PX + (box?.spreadEm ?? 0) * fontSize,
+  right: SIDE_PX + (box?.spreadEm ?? 0) * fontSize,
   margin: 0,
   fontFamily: theme.fontFamily,
   fontWeight: theme.fontWeight,
@@ -43,6 +60,7 @@ const textBase = (theme: Theme): React.CSSProperties => ({
   textAlign: "center",
   textShadow: theme.outline,
   overflowWrap: "anywhere",
+  ...(theme.textTransform ? { textTransform: theme.textTransform } : {}),
 });
 
 const Captions: React.FC<{ groups: CaptionGroup[]; theme: Theme }> = ({
@@ -58,13 +76,21 @@ const Captions: React.FC<{ groups: CaptionGroup[]; theme: Theme }> = ({
   return (
     <p
       style={{
-        ...textBase(theme),
+        ...textBase(theme, group.fontSize, theme.captionBox),
         bottom: group.bottomPx,
         fontSize: group.fontSize,
         lineHeight: theme.lineHeight.caption,
       }}
     >
-      <span style={group.plate ? captionPlate(theme) : undefined}>
+      <span
+        style={
+          theme.captionBox
+            ? textBox(theme.captionBox)
+            : group.plate && theme.captionPlate
+              ? captionPlate(theme.captionPlate)
+              : undefined
+        }
+      >
         {group.words.map((word, i) => {
           const next = group.words[i + 1];
           const active =
@@ -100,16 +126,21 @@ const HookTitle: React.FC<{ hook: Hook; theme: Theme }> = ({
   return (
     <p
       style={{
-        ...textBase(theme),
+        ...textBase(theme, hook.fontSize, theme.hookBox),
         top: hook.topPx,
         fontSize: hook.fontSize,
         lineHeight: theme.lineHeight.hook,
         // ровные строки без одинокого слова внизу; число строк то же, что при обычном переносе
         textWrap: "balance",
         opacity,
+        ...(theme.hookText ? { color: theme.hookText } : {}),
       }}
     >
-      {hook.text}
+      {theme.hookBox ? (
+        <span style={textBox(theme.hookBox)}>{hook.text}</span>
+      ) : (
+        hook.text
+      )}
     </p>
   );
 };
@@ -143,8 +174,10 @@ export const TalkingHead: React.FC<TalkingHeadProps> = ({
   inserts,
   cards,
   sounds,
+  theme: themeKey,
+  header,
 }) => {
-  const theme = THEME;
+  const theme: Theme = THEMES[themeKey ?? "calm"];
   return (
     <AbsoluteFill style={{ backgroundColor: "#000" }}>
       <BaseVideo
@@ -171,6 +204,7 @@ export const TalkingHead: React.FC<TalkingHeadProps> = ({
           <HookTitle hook={hook} theme={theme} />
         </Sequence>
       ) : null}
+      {header ? <Header header={header} theme={theme} /> : null}
     </AbsoluteFill>
   );
 };

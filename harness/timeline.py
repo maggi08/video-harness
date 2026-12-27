@@ -6,7 +6,8 @@
 музыки дробные: спад и подъём длятся 4,5 кадра. Слой `zooms` — планы крупности режима
 «динамика» (`zoom.py`), в «голове» пуст; `inserts` — перебивки и скриншоты (`inserts.py`). `lost` —
 вставки из плана, которым не нашлось места; `cards` — плашки и крупные цифры (`cards.py`),
-`sounds` — звуки появления вставок (`sounds.py`).
+`sounds` — звуки появления вставок (`sounds.py`). `style` (стиль оформления, `styles.py`) и слой
+`header` (шапка) пишутся, только когда они есть: без них ролик `спокойный`.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from harness import cut, request
+from harness import cut, request, styles
 
 VERSION = 1
 FILE_NAME = "timeline.json"
@@ -55,6 +56,9 @@ _INSERT_PROPS = (
 )  # fmt: skip
 _CARD = {"startFrame": int, "endFrame": int, "kind": str, "box": list, "fontSize": int, "top": _NUM}
 _SOUND = {"startFrame": int, "endFrame": int, "file": str, "gain": _NUM}
+_HEADER_PROPS = ("text", "fontSize", "top", "height", "padX", "barTop", "barHeight")
+_HEADER = {"text": str, "fontSize": int, "top": _NUM, "height": int, "padX": int, "barTop": _NUM,
+           "barHeight": int, "box": list}  # fmt: skip
 _CARD_PROPS = {
     PLATE: ("plate", ("lines", "fontSize", "lineHeight", "top", "height", "padX")),
     DIGIT: ("digit", ("prefix", "number", "suffix", "unit", "unitSize", "steps", "fontSize", "affixSize", "numberHeight",
@@ -104,6 +108,8 @@ def build(
     lost: list[str] | None = None,
     cards: list[dict[str, Any]] | None = None,
     sounds: list[dict[str, Any]] | None = None,
+    style: styles.Style = styles.CALM,
+    header: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Документ таймлайна. `groups` и `hook` — раскладка `assemble` в кадрах, `music` — файл и
     ключевые кадры `[секунды, множитель]`. `crop` — окно, вырезанное из `base` перед рендером (запись не
@@ -147,6 +153,7 @@ def build(
         "durationFrames": total_frames,
         "durationSeconds": _seconds(total_frames, fps),
         "mode": mode,
+        **({} if style is styles.CALM else {"style": style.name}),
         "base": {"file": str(base), **({} if crop is None else {"crop": crop})},
         "clips": placed,
         **({"lost": lost} if lost else {}),
@@ -160,6 +167,7 @@ def build(
             "inserts": [timed(i, i["startFrame"]) for i in inserts or []],
             "cards": [timed(c, c["startFrame"]) for c in cards or []],
             "sounds": [timed(x, x["startFrame"]) for x in sounds or []],
+            **({"header": header} if header else {}),
         },
     }
 
@@ -244,6 +252,10 @@ def validate(doc: Any) -> dict[str, Any]:
             f"timeline.json: поле «version» = {doc['version']!r}, поддерживается только {VERSION}"
         )
     _check(doc, _FIELDS, "")
+    if "style" in doc and doc["style"] not in styles.BY_NAME:
+        raise TimelineError(
+            f"timeline.json: поле «style» — неизвестный стиль; есть: {', '.join(styles.BY_NAME)}"
+        )
     _check(doc["base"], {"file": str}, "base")
     for n, clip in enumerate(doc["clips"]):
         _check(clip, _CLIP, f"clips[{n}]")
@@ -261,6 +273,8 @@ def validate(doc: Any) -> dict[str, Any]:
         _check(group, _GROUP, f"layers.subtitles[{n}]")
         for k, word in enumerate(group["words"]):
             _check(word, _WORD, f"layers.subtitles[{n}].words[{k}]")
+    if layers.get("header") is not None:
+        _check(layers["header"], _HEADER, "layers.header")
     if layers["title"] is not None:
         _check(layers["title"], _TITLE, "layers.title")
     if layers["music"] is not None:
@@ -320,7 +334,12 @@ def props(doc: dict[str, Any]) -> dict[str, Any]:
          "src": sound_name(x), "gain": x["gain"]}
         for x in layers["sounds"]
     ]  # fmt: skip
+    style = styles.of(doc.get("style"))
+    header = layers.get("header")
     return {
+        # `спокойный` без шапки — props прежние
+        **({} if style is styles.CALM else {"theme": style.key}),
+        **({"header": {k: header[k] for k in _HEADER_PROPS}} if header else {}),
         # без наездов, вставок, плашек и звуков полей нет: props «головы» прежние
         **({"zooms": zooms} if zooms else {}),
         **({"inserts": inserts} if inserts else {}),

@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from harness import assemble, audio, cli, config, cut, probe, qa, request, transcribe
+from harness import assemble, audio, cli, config, cut, probe, qa, request, styles, transcribe
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_cut import OUT, _doc, needs_media
@@ -212,14 +212,14 @@ def test_cli_assemble_reports_error(tmp_path, capsys):
 
 def test_fit_text_wraps_shrinks_and_truncates_with_ellipsis():
     box = assemble.BOX_SHARE * (TOL["safe_zone"]["bottom"] - TOL["safe_zone"]["top"]) * 1920
-    size, text, note = assemble.fit_text("Привет", assemble.HOOK_SIZE, box)
-    assert (size, text, note) == (assemble.HOOK_SIZE, "Привет", None)
-    size, text, note = assemble.fit_text(LONG_HOOK, assemble.HOOK_SIZE, box)
-    assert assemble.MIN_SIZE <= size < assemble.HOOK_SIZE and text == LONG_HOOK and note
-    assert assemble.count_lines(text, size) * size * assemble.LINE_HEIGHT <= box
-    size, text, note = assemble.fit_text(LONG_HOOK * 6, assemble.HOOK_SIZE, box)
+    size, text, note = assemble.fit_text("Привет", styles.CALM.hook_size, box)
+    assert (size, text, note) == (styles.CALM.hook_size, "Привет", None)
+    size, text, note = assemble.fit_text(LONG_HOOK, styles.CALM.hook_size, box)
+    assert assemble.MIN_SIZE <= size < styles.CALM.hook_size and text == LONG_HOOK and note
+    assert assemble.count_lines(text, size) * size * styles.CALM.line_height <= box
+    size, text, note = assemble.fit_text(LONG_HOOK * 6, styles.CALM.hook_size, box)
     assert size == assemble.MIN_SIZE and text.endswith("…") and "обрезано" in note
-    assert assemble.count_lines(text, size) * size * assemble.LINE_HEIGHT <= box
+    assert assemble.count_lines(text, size) * size * styles.CALM.line_height <= box
     # слово шире строки рвётся, а не выходит за поля
     assert assemble.count_lines("щ" * 80, 48) >= 3
 
@@ -231,7 +231,7 @@ def test_long_caption_group_shrinks_inside_its_box():
     groups = assemble.layout_groups(words, FPS, 200, 300.0, notes)
     assert all(g["fontSize"] >= assemble.MIN_SIZE for g in groups)
     assert notes and all("субтитры" in n for n in notes)
-    assert groups[0]["fontSize"] < assemble.CAPTION_SIZE
+    assert groups[0]["fontSize"] < styles.CALM.caption_size
 
 
 def test_hook_window_comes_from_tolerances_not_a_constant():
@@ -593,8 +593,8 @@ def test_hook_title_top_gap_covers_capital_diacritics_and_ocr_pad():
     zone_top = TOL["safe_zone"]["top"]
     for size in (48, 76):
         top = assemble.hook_top_px(size, zone_top)
-        assert top - zone_top * assemble.FRAME_H >= (assemble.ACCENT_EM + assemble.OCR_PAD_EM) * size
-    hook_props = assemble.hook_top_px(assemble.HOOK_SIZE, zone_top)
+        assert top - zone_top * assemble.FRAME_H >= (styles.CALM.accent_em + styles.CALM.ocr_pad_em) * size
+    hook_props = assemble.hook_top_px(styles.CALM.hook_size, zone_top)
     assert hook_props > assemble.FRAME_H * zone_top + 24
 
 

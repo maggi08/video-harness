@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from harness import assemble, config, placement, probe, qa, reel, request, vision
+from harness import assemble, config, placement, probe, qa, reel, request, styles, vision
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_cut import needs_media
@@ -218,7 +218,7 @@ def _shrink(*spans: tuple[float, float]) -> tuple[dict, str | None]:
 
 def test_the_title_shrinks_to_stay_off_the_hair_while_it_stays_big():
     hook, note = _shrink((0.33, 0.63))
-    assert assemble.HOOK_HAIR_SIZE <= hook["fontSize"] < 76 and "волосы" in note
+    assert styles.CALM.hair_size <= hook["fontSize"] < 76 and "волосы" in note
     assert placement.fits(assemble._hook_box(hook, 0.15), [_area((0.33, 0.63))])
     assert _shrink((0.40, 0.70))[1] is None
 

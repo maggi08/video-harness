@@ -6,6 +6,8 @@
 Whisper) лежат в своих обычных местах. Записи и образцы только читаются. Версии не перезаписываются:
 каждый `run` — `out/v(N+1)`; список вырезов версии копируется в её папку (`cut-report.md`).
 
+`styles`: кадры ролика в трёх стилях листом `styles.jpg`, без полного рендера и без траты версии.
+
 `plan`: проверка заявки → приведение, нарезка и слова без рендера → текст с временем и
 `inserts.yaml` для вставок режима «динамика».
 
@@ -18,6 +20,7 @@ Whisper) лежат в своих обычных местах. Записи и �
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import os
@@ -42,6 +45,8 @@ from harness import (
     profile,
     qa,
     request,
+    styles,
+    timeline,
     transcribe,
 )
 from harness.text import code_span, display_name
@@ -56,6 +61,7 @@ FIELDS = (
     ("название", False, "как называется ролик"),
     ("режим", False, "голова (пусто — она же) или динамика"),
     ("звуки", False, "да / без: звуки появления вставок; пусто — да в «динамике»"),
+    ("стиль", False, "спокойный (пусто — он же), новостной или терминальный; лист — `reel styles`"),
     ("язык", True, "язык речи: ru, en, kk…"),
     ("длительность", False, "секунды или м:сс; если задана, блокирует приёмку"),
     ("roll a", True, "файлы записи через `;`"),
@@ -85,6 +91,8 @@ def field_lines() -> list[str]:
 def problems(req: request.Request) -> list[str]:
     """Что не так с заявкой: пустые обязательные поля, файлы, которых нет, ссылки вместо файлов."""
     out = request.choice_problems(req)
+    if req.style in styles.BY_NAME and (problem := styles.font_problem(styles.of(req.style))):
+        out.append(problem)
     if not req.language:
         out.append("пусто обязательное поле «язык»")
     if not req.roll_a:
@@ -315,6 +323,7 @@ def render_report(ctx: dict[str, Any]) -> str:
         "## Что сделано",
         "",
         f"- Режим: {req.mode}",
+        f"- Стиль: {styles.of(req.style).name}",
         f"- Запись (roll a): {', '.join(code_span(f.name) for f in req.roll_a)}; язык {req.language}",
         f"- Расшифровка: TranscribeTool {code_span(str(ctx.get('transcribe') or '?')[:12])}",
     ]
@@ -348,6 +357,7 @@ def render_report(ctx: dict[str, Any]) -> str:
             f"музыка: {code_span(a['music']) if a['music'] else 'без музыки'}"),
             f"- Громкость: {loud['lufs']} LUFS, пик {loud['true_peak']} dBTP",
         ]
+        lines += [f"- {display_name(n, 600)}" for n in a.get("style_notes") or []]
         lines += [f"- {display_name(n, 600)}" for n in a.get("mode_notes") or []]
         lines += [f"- {display_name(n, 600)}" for n in a.get("insert_notes") or []]
         lines += [f"- Вписывание текста: {display_name(n, 300)}" for n in a.get("notes") or []]
@@ -554,7 +564,7 @@ def run_plan(
         lines.append(f"Создан {target}: впишите вставки и запустите `harness reel run`.")
         return result
     try:
-        items = inserts.load(paths, folder, max_s)
+        items = inserts.load(paths, folder, max_s, styles.of(req.style))
         placed, lost, notes = assemble.place_inserts(paths, work / "cut", items, tolerances)
     except errors.PIPELINE_ERRORS as exc:
         placed, lost, notes = [], [str(exc)], []
@@ -585,7 +595,7 @@ def run_reel(
     items: list[inserts.Insert] = []
     if req.mode == request.MODE_DYNAMIC:
         try:  # всё, что не требует слов, — до приведения и распознавания
-            items = inserts.load(paths, folder, _max_insert_s(tolerances))
+            items = inserts.load(paths, folder, _max_insert_s(tolerances), styles.of(req.style))
         except inserts.InsertsError as exc:
             return _insert_refusal([str(exc)])
     out_root = folder / "out"
@@ -729,6 +739,152 @@ def run_reel(
         lines.append(f"Ошибка: {display_name(ctx['history'][-1].get('error', '?'), 300)}")
     lines.append("Остановка: покажите черновик и отчёт владельцу; экспорт — только по его слову.")
     return {"code": 0 if passed else 1, "lines": lines, "version": version}
+
+
+# --- styles ---------------------------------------------------------------------------------------
+
+SHEET_NAME = "styles.jpg"
+SHEET_SCALE = 0.4  # кадр листа: 432×768
+STILL_TIMEOUT_S = 600
+
+
+def moments(doc: dict[str, Any]) -> list[tuple[str, int]]:
+    """[(что, кадр)] по одному на то, что есть в ролике: титр, субтитры, плашка, цифра. Берётся
+    середина показа; у цифры — кадр после счёта."""
+    layers = doc["layers"]
+    out: list[tuple[str, int]] = []
+    title = layers["title"]
+    if title:
+        out.append(("титр", title["endFrame"] // 2))
+    after = title["endFrame"] if title else 0
+    busy = timeline.hidden_spans(doc)
+    groups = [g for g in layers["subtitles"] if g["startFrame"] >= after] or layers["subtitles"]
+    plain = [g for g in groups if not timeline.covered(busy, g["startFrame"])] or groups
+    if plain:
+        group = plain[0]
+        words = group["words"]
+        # кадр внутри группы: слова могли начаться, пока её не было на экране (под титром)
+        at = max(group["startFrame"], words[min(1, len(words) - 1)]["startFrame"]) + 1
+        out.append(("субтитры", min(at, group["endFrame"] - 1)))
+    for what, kind in (("плашка", timeline.PLATE), ("цифра", timeline.DIGIT)):
+        card = next((c for c in layers["cards"] if c["kind"] == kind), None)
+        if card:
+            out.append((what, card["startFrame"] + (card["endFrame"] - card["startFrame"]) * 3 // 4))
+    return out
+
+
+def style_sheet(paths: dict[str, Any], cells: list[list[Path]], dest: Path, work: Path) -> None:
+    """Кадры `cells` (строка — момент, столбец — стиль) одним листом; над столбцом — имя стиля."""
+    width = round(assemble.FRAME_W * SHEET_SCALE)
+    cmd = [*audio.ffmpeg_cmd(paths), "-y"]
+    for row in cells:
+        for cell in row:
+            cmd += ["-i", str(cell)]
+    font = next(f for f in qa.FONT_CANDIDATES if Path(f).is_file())
+    chain, columns = [], len(styles.STYLES)
+    for n in range(len(cells) * columns):
+        chain.append(f"[{n}:v]scale={width}:-2,pad=iw+8:ih+8:4:4:color=white[c{n}]")
+    for r in range(len(cells)):
+        inputs = "".join(f"[c{r * columns + k}]" for k in range(columns))
+        chain.append(f"{inputs}hstack=inputs={columns}[r{r}]")
+    rows = "".join(f"[r{r}]" for r in range(len(cells)))
+    body = f"{rows}vstack=inputs={len(cells)}" if len(cells) > 1 else f"{rows}null"
+    labels = []
+    for k, style in enumerate(styles.STYLES):
+        text = work / f"label-{k}.txt"
+        text.write_text(style.name, encoding="utf-8")
+        labels.append(
+            f"drawtext=fontfile='{font}':textfile='{text}':fontsize=32:fontcolor=black:"
+            f"x={k * (width + 8)}+({width + 8}-tw)/2:y=12"
+        )
+    chain.append(f"{body},pad=iw:ih+56:0:56:color=white,{','.join(labels)}[out]")
+    cmd += ["-filter_complex", ";".join(chain), "-map", "[out]", "-frames:v", "1", "-q:v", "3",
+            "-update", "1", str(dest)]  # fmt: skip
+    audio.run_ffmpeg(cmd, STILL_TIMEOUT_S, "лист стилей")
+
+
+def run_styles(
+    paths: dict[str, Any], folder: Path, *, sets: list[str] | None = None, log: Log = _noop
+) -> dict[str, Any]:
+    """`reel styles`: кадры ролика в трёх стилях листом `styles.jpg` в папке ролика, без полного
+    рендера. Версии не тратит и `status.json` не трогает. Запись приводится и режется так же, как в
+    `reel plan` (распознавание берётся из кэша, пока запись, язык и куски те же); `стиль` из заявки
+    не в счёт — показываются все."""
+    start = _start(paths, folder, sets)
+    if isinstance(start, dict):
+        return start
+    req, folder = start.req, start.folder
+    if found := [p for style in styles.STYLES if (p := styles.font_problem(style))]:
+        return _refusal(2, *found)
+    tolerances = config.load_tolerances()
+    max_s = _max_insert_s(tolerances)
+    work = folder / "work"
+    cut_dir = work / "cut"
+    lines: list[str] = []
+    try:
+        # тексты должны входить в кадр в каждом из стилей: это тоже проблема `inserts.yaml`
+        items = []
+        if req.mode == request.MODE_DYNAMIC:
+            for style in styles.STYLES:
+                items = inserts.load(paths, folder, max_s, style)
+    except inserts.InsertsError as exc:
+        return _insert_refusal([str(exc)])
+    try:
+        work.mkdir(exist_ok=True)
+        cut_run = _ingest(paths, req, work, log)
+        log("Нарезка…")
+        cut_run(start.sets, None)
+        if items:
+            _, lost, _ = assemble.place_inserts(paths, cut_dir, items, tolerances)
+            if lost:
+                return _insert_refusal(lost)
+        with tempfile.TemporaryDirectory(prefix="styles-", dir=work) as tmp:
+            sheet = folder / SHEET_NAME
+            _draw_sheet(paths, req, cut_dir, sheet, Path(tmp), log, lines)
+    except errors.PIPELINE_ERRORS as exc:
+        return _refusal(1, f"Ошибка: {display_name(exc, 600)}")
+    lines.append(f"Лист стилей: {sheet}")
+    return {"code": 0, "version": None, "lines": lines}
+
+
+def _draw_sheet(
+    paths: dict[str, Any],
+    req: request.Request,
+    cut_dir: Path,
+    sheet: Path,
+    tmp: Path,
+    log: Log,
+    lines: list[str],
+) -> None:
+    faces: dict[Any, Any] = {}
+    notes: list[list[str]] = []
+    frames: list[tuple[str, int]] = []
+    columns: list[list[Path]] = []
+    for style in styles.STYLES:
+        log(f"Стиль «{style.name}»: раскладка и кадры…")
+        folder = tmp / style.key
+        folder.mkdir()
+        built = assemble.run_assemble(
+            paths, cut_dir, folder / "reel.mp4", req=dataclasses.replace(req, style=style.name),
+            work_root=folder, cache_dir=cut_dir.parent / "inserts-cache", draft_only=True,
+            seen_faces=faces,
+        )  # fmt: skip
+        notes.append(built["notes"])
+        # моменты — по первому стилю: кадры в столбцах одни и те же
+        frames = frames or moments(built["doc"])
+        if not frames:
+            raise assemble.AssembleError("в ролике нет ни титра, ни субтитров, ни плашек: сравнивать нечего")
+        columns.append(
+            assemble.stills(paths, built["doc"], built["video"], [n for _, n in frames], folder)
+        )
+    style_sheet(paths, [list(row) for row in zip(*columns)], sheet, tmp)
+    # общее для трёх стилей (отказ Vision, непоставленная вставка) — один раз, остальное по стилям
+    common = [n for n in notes[0] if all(n in other for other in notes[1:])]
+    lines += [display_name(n, 600) for n in common]
+    for style, own in zip(styles.STYLES, notes, strict=True):
+        lines += [f"{style.name}: {display_name(n, 600)}" for n in own if n not in common]
+    fps = built["doc"]["fps"]
+    lines.append("Кадры листа сверху вниз: " + ", ".join(f"{what} ({n / fps:.2f} с)" for what, n in frames))
 
 
 # --- export ---------------------------------------------------------------------------------------

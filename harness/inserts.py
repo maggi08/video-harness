@@ -11,12 +11,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import hashlib
 import json
 import math
 import subprocess
 import tempfile
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -36,6 +38,7 @@ from harness import (
     transcribe,
     vision,
 )
+from harness.styles import CALM, Style
 from harness.text import code_span, display_name
 
 FILE_NAME = "inserts.yaml"
@@ -204,7 +207,7 @@ def _text(entry: dict[str, Any], name: str) -> str | None:
 
 
 def _entry(
-    paths: dict[str, Any], folder: Path, entry: Any, n: int, max_s: float
+    paths: dict[str, Any], folder: Path, entry: Any, n: int, max_s: float, style: Style
 ) -> Insert:
     if not isinstance(entry, dict):
         raise InsertsError("это не список полей «имя: значение»")
@@ -243,7 +246,7 @@ def _entry(
     if alien := [k for k in entry if k not in (*COMMON_FIELDS, *KIND_FIELDS[kind]) and entry[k] is not None]:
         raise InsertsError(f"у вида «{kind}» нет поля «{alien[0]}»")
     if kind not in MEDIA:
-        return _card(entry, Insert(n, kind, phrase, occurrence, None, duration, None, False))
+        return _card(entry, Insert(n, kind, phrase, occurrence, None, duration, None, False), style)
     name = _text(entry, "файл")
     if not name:
         raise InsertsError("пусто поле «файл»")
@@ -271,14 +274,24 @@ def _entry(
     )
 
 
-def _card(entry: dict[str, Any], item: Insert) -> Insert:
+@contextlib.contextmanager
+def _fitting(style: Style) -> Iterator[None]:
+    """Отказ вписывания называет стиль: в другом тот же текст может входить."""
+    try:
+        yield
+    except cards.CardError as exc:
+        raise InsertsError(f"{exc} (стиль «{style.name}»)") from exc
+
+
+def _card(entry: dict[str, Any], item: Insert, style: Style) -> Insert:
     """Плашка и цифра: текст проверяется на то, что он есть и входит в кадр."""
     try:
         if item.kind == PLATE:
             if not (text := _text(entry, "текст")):
                 raise InsertsError("пусто поле «текст»")
             text = " ".join(text.split())
-            cards.plate_fits(text)
+            with _fitting(style):
+                cards.plate_fits(text, style)
             return replace(item, text=text)
         raw = entry.get("значение")
         if raw is not None and not isinstance(raw, str):
@@ -287,14 +300,17 @@ def _card(entry: dict[str, Any], item: Insert) -> Insert:
             raise InsertsError("пусто поле «значение»")
         caption = _text(entry, "подпись")
         caption = " ".join(caption.split()) if caption else None
-        cards.digit_fit(value, caption)
+        cards.parse_value(value)  # «нет числа» от стиля не зависит
+        with _fitting(style):
+            cards.digit_fit(value, caption, style=style)
         return replace(item, value=value, caption=caption)
     except cards.CardError as exc:
         raise InsertsError(str(exc)) from exc
 
 
-def load(paths: dict[str, Any], folder: Path, max_s: float) -> list[Insert]:
-    """Вставки из `folder/inserts.yaml`; нет файла — пусто. Все проблемы — одним `InsertsError`."""
+def load(paths: dict[str, Any], folder: Path, max_s: float, style: Style = CALM) -> list[Insert]:
+    """Вставки из `folder/inserts.yaml`; нет файла — пусто. Все проблемы — одним `InsertsError`.
+    `style` — по нему проверяется, входят ли тексты плашек и цифр в кадр."""
     source = folder / FILE_NAME
     if not source.is_file():
         return []
@@ -312,7 +328,7 @@ def load(paths: dict[str, Any], folder: Path, max_s: float) -> list[Insert]:
     out, problems = [], []
     for n, entry in enumerate(entries, 1):
         try:
-            out.append(_entry(paths, folder, entry, n, max_s))
+            out.append(_entry(paths, folder, entry, n, max_s, style))
         except InsertsError as exc:
             kind = entry.get("вид") if isinstance(entry, dict) else None
             label = f" ({display_name(kind, 40)})" if kind else ""
@@ -700,9 +716,11 @@ def layer(
     zone_top: float,
     captions_top: float,
     title: tuple[int, float] | None = None,
+    header: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Слой `inserts` таймлайна и заметки отчёта. `title` — (кадр, где титр гаснет, низ его рамки px):
-    скриншот под титром начинается ниже него."""
+    скриншот под титром начинается ниже него. С шапкой (`header`) `zone_top` — её низ, и страница
+    выше него не видна."""
     out, notes = [], []
     for p in placed:
         item = p.insert
@@ -739,6 +757,8 @@ def layer(
                 dark = _brightness(paths, file, extra["markers"][0], work) < DARK
                 extra["blend"] = "screen" if dark else "multiply"
             top_edge = zone_top
+            if header:
+                extra["clipTop"] = round(top_edge * placement.FRAME_H, 1)
             if title and p.start < title[0]:
                 top_edge = max(zone_top, (title[1] + placement.MARGIN_PX) / placement.FRAME_H)
                 extra["clipTop"] = round(top_edge * placement.FRAME_H, 1)

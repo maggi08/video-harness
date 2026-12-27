@@ -53,9 +53,24 @@ const Plate: React.FC<{ card: PlateCard; theme: Theme; frame: number }> = ({
           fontWeight: theme.fontWeight,
           fontSize: card.fontSize,
           lineHeight: card.lineHeight,
+          ...(theme.textTransform
+            ? { textTransform: theme.textTransform }
+            : {}),
         }}
       >
-        <Lines lines={card.lines} />
+        {theme.card.textShift ? (
+          <div
+            style={{
+              position: "relative",
+              top: `${theme.card.textShift}em`,
+              textAlign: "center",
+            }}
+          >
+            <Lines lines={card.lines} />
+          </div>
+        ) : (
+          <Lines lines={card.lines} />
+        )}
       </div>
     </div>
   );
@@ -85,6 +100,7 @@ const Digit: React.FC<{ card: DigitCard; theme: Theme; frame: number }> = ({
         fontWeight: theme.fontWeight,
         fontVariantNumeric: "tabular-nums",
         textShadow: theme.digit.shadow,
+        ...(theme.textTransform ? { textTransform: theme.textTransform } : {}),
       }}
     >
       <div
@@ -100,7 +116,13 @@ const Digit: React.FC<{ card: DigitCard; theme: Theme; frame: number }> = ({
         {/* приставка, число и слитный суффикс центрируются вместе; цифры одной ширины
             (tabular-nums), поэтому сдвиг бывает только когда знаков в числе прибавляется */}
         <span style={affix}>{card.prefix}</span>
-        <span style={{ color: theme.digit.number, whiteSpace: "pre" }}>
+        <span
+          style={{
+            color: theme.digit.number,
+            whiteSpace: "pre",
+            wordSpacing: theme.digit.wordSpacing,
+          }}
+        >
           {shown}
         </span>
         <span style={affix}>{card.suffix}</span>
@@ -116,6 +138,16 @@ const Digit: React.FC<{ card: DigitCard; theme: Theme; frame: number }> = ({
         >
           {card.unit}
         </div>
+      ) : null}
+      {theme.digit.bar ? (
+        <div
+          style={{
+            width: theme.digit.bar.width,
+            height: theme.digit.bar.height,
+            margin: `${theme.digit.bar.margin}px auto`,
+            backgroundColor: theme.digit.bar.color,
+          }}
+        />
       ) : null}
       <div
         style={{

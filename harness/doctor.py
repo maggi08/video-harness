@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from harness import ffskill, transcribe
+from harness import ffskill, styles, transcribe
 
 INSTALL_FULL = "brew install ffmpeg-full"
 FFMPEG_FILTERS = (
@@ -242,6 +242,17 @@ def _check_transcribe(paths: dict[str, Any]) -> list[Check]:
     return checks
 
 
+def _check_fonts() -> list[Check]:
+    """Шрифты стилей: без файла шрифта стиль не собирается; `спокойный` берёт любой из своего набора."""
+    return [
+        Check(f"шрифт стиля «{s.name}»", "OK", f"{s.font}: {s.font_file}")
+        if (problem := styles.font_problem(s)) is None
+        else Check(f"шрифт стиля «{s.name}»", "FAIL", problem, "вернуть системный шрифт macOS")
+        for s in styles.STYLES
+        if s.font_file
+    ]
+
+
 def run_checks(paths: dict[str, Any]) -> list[Check]:
     absent = [k for k in REQUIRED_KEYS if k not in paths]
     if absent:
@@ -319,7 +330,7 @@ def run_checks(paths: dict[str, Any]) -> list[Check]:
     remotion_dir = Path(paths["remotion_dir"])
     checks.append(_check_remotion_deps(remotion_dir))
     checks.append(_remotion_info(remotion_dir))
-    return checks
+    return checks + _check_fonts()
 
 
 def format_table(checks: list[Check]) -> str:

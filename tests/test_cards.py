@@ -26,6 +26,7 @@ from harness import (
     reel,
     request,
     sounds,
+    styles,
     timeline,
     vision,
     zoom,
@@ -121,6 +122,9 @@ def test_ac_5_2_the_count_keeps_the_format_and_ends_on_the_value_of_the_file(val
         ("5 трлн $", ("", "5", "", "трлн $")),
         ("1 250", ("", "1 250", "", "")),
         ("10 000 қадам", ("", "10 000", "", "қадам")),
+        # D14б (n-1): цифры без букв остаются у числа, а не уезжают под него
+        ("+7 701 123 45 67", ("+", "7 701 123", " 45 67", "")),
+        ("1 000 000 / 12", ("", "1 000 000", " / 12", "")),
     ],
 )
 def test_ac_5_2_only_the_words_behind_the_number_go_under_it(value, shown):
@@ -136,6 +140,70 @@ def test_ac_5_2_a_range_stands_whole_and_is_not_counted(value, number, unit):
     fit = cards.digit_layout(value, None, 90, FPS, 300.0, 1250.0)
     assert (fit["prefix"], fit["number"], fit["suffix"], fit["unit"]) == ("", number, "", unit)
     assert fit["steps"] == []
+
+
+# D14б (n-2): валюта или процент у первого числа диапазона не делают его счётом от нуля
+@pytest.mark.parametrize(
+    ("value", "prefix", "number", "suffix"),
+    [
+        ("10%-15%", "", "10%-15", "%"),
+        ("10% - 15%", "", "10% - 15", "%"),
+        ("$5 - $10", "$", "5 - $10", ""),
+        ("5 000 ₸ - 10 000 ₸", "", "5 000 ₸ - 10 000", " ₸"),
+        ("−10…−5 %", "", "−10…−5", " %"),
+        # единица словом у первого числа
+        ("$5K - $10K", "$", "5K - $10K", ""),
+        ("10k-15k", "", "10k-15k", ""),
+        ("5 мин - 10 мин", "", "5 мин - 10 мин", ""),
+        ("10 °C - 15 °C", "", "10 °C - 15 °C", ""),
+        ("10 тыс - 15 тыс", "", "10 тыс - 15 тыс", ""),
+    ],
+)
+def test_a_range_with_signs_stands_whole(value, prefix, number, suffix):
+    fit = cards.digit_layout(value, None, 90, FPS, 300.0, 1250.0)
+    assert (fit["prefix"], fit["number"], fit["suffix"], fit["unit"]) == (prefix, number, suffix, "")
+    assert fit["steps"] == [] and fit["fontSize"] >= cards.RANGE_MIN
+
+
+@pytest.mark.parametrize("style", styles.STYLES, ids=lambda s: s.key)
+def test_a_long_range_moves_the_second_unit_down_instead_of_refusing(style):
+    fit = cards.digit_fit("5 000 тг - 10 000 тг", None, style=style)
+    shown = f"{fit['number']} {fit['unit']}".strip()
+    assert shown == "5 000 тг - 10 000 тг" and fit["fontSize"] >= cards.RANGE_MIN
+
+
+# D14б (n-3): у диапазона счёта нет, и две цифры встык с одним числом различаются только текстом.
+# У считаемой цифры с тем же числом на стыке меняется само число: счёт снова идёт от нуля
+@needs_media
+@needs_render
+@pytest.mark.parametrize(
+    "pair",
+    [
+        (("10-15 минут", "утром"), ("10-15 секунд", "вечером перед сном")),
+        (("10 000 қадам", None), ("10 000 қадам", None)),
+        (("100 ₸", None), ("100 ₸", None)),
+    ],
+    ids=["range", "counted-unit", "counted-sign"],
+)
+def test_two_digits_with_the_same_number_back_to_back_are_confirmed(tmp_path, pair):
+    public = tmp_path / "public"
+    public.mkdir()
+    _ffmpeg("-f", "lavfi", "-i", "testsrc2=s=1080x1920:r=30:d=6", *BT709, str(public / "video.mp4"))
+    drawn = [
+        {"startFrame": a, "endFrame": b, "kind": "цифра",
+         **cards.digit_layout(value, caption, b - a, FPS, 300.0, 1250.0)}
+        for (a, b), (value, caption) in zip(((30, 90), (90, 150)), pair, strict=True)
+    ]  # fmt: skip
+    doc = timeline.build(
+        fps=FPS, width=1080, height=1920, total_frames=180, base=public / "video.mp4",
+        clips=[(str(public / "video.mp4"), 0, 180)], groups=[], hook=None, music=None, cards=drawn,
+    )  # fmt: skip
+    video = tmp_path / "same.mp4"
+    assemble.render(PATHS, timeline.props(doc), public, video, tmp_path)
+    events = motion.confirm(PATHS, video, doc, tmp_path, TOL["dynamics"])
+    assert [e["frame"] for e in events] == [30, 90, 150] and all(e["seen"] for e in events), events
+    bare = motion.confirm(PATHS, public / "video.mp4", doc, tmp_path, TOL["dynamics"])
+    assert not [e for e in bare if e["seen"]]
 
 
 @pytest.mark.parametrize("value", ["5 трлн $", "x2", "10 000", "0", "10-15 минут"])

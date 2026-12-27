@@ -22,6 +22,7 @@ from harness import (
     qa,
     reel,
     request,
+    styles,
     transcribe,
 )
 
@@ -205,7 +206,10 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
         return _bad_input("assemble", "; ".join(found))
     if req and req.base and req.mode == request.MODE_DYNAMIC:
         try:  # плохой `inserts.yaml` — не тот ввод, до работы
-            inserts.load(paths, req.base, float(config.load_tolerances()["dynamics"]["max_static_s"]))
+            inserts.load(
+                paths, req.base, float(config.load_tolerances()["dynamics"]["max_static_s"]),
+                styles.of(req.style),
+            )  # fmt: skip
         except inserts.InsertsError as exc:
             return _bad_input("assemble", exc)
     try:
@@ -231,7 +235,7 @@ def _cmd_reel(args: argparse.Namespace) -> int:
     paths = config.load_paths(Path(args.paths) if args.paths else None)
     folder = Path(args.dir).expanduser()
     if args.reel_command != "export":
-        step = reel.run_plan if args.reel_command == "plan" else reel.run_reel
+        step = {"plan": reel.run_plan, "run": reel.run_reel, "styles": reel.run_styles}[args.reel_command]
         res = step(paths, folder, sets=args.set or [], log=lambda m: print(m, flush=True))
     else:
         if not folder.is_dir():
@@ -314,6 +318,7 @@ def build_parser() -> argparse.ArgumentParser:
     for name, text in (
         ("plan", "приведение, нарезка и слова без рендера; текст с временем и inserts.yaml"),
         ("run", "прогнать заявку до черновика и отчёта (v(N+1)), остановиться"),
+        ("styles", "кадры ролика в трёх стилях листом styles.jpg, без полного рендера"),
         ("export", "скопировать черновик последней версии в final.mp4, только при PASS"),
     ):
         p = reel_sub.add_parser(name, help=text)

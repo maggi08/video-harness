@@ -352,6 +352,7 @@ class OwnText:
     inserts: tuple[tuple[float, float], ...] = ()  # когда на экране вставка: (с, до)
     boxes: tuple[tuple[float, float, float, float], ...] = ()  # (с, до, верх, низ) нашего текста
     cards: tuple[tuple[float, float, float, float], ...] = ()  # плашки и цифры: (с, до, верх, низ)
+    header: tuple[float, float, float, float, list[str]] | None = None  # шапка: то же и её слова
 
     def _subtitle_pool(self, t: float) -> list[str]:
         # группа показана целиком, пока видна: в кадре слова до и после текущего
@@ -387,6 +388,11 @@ class OwnText:
         размытый кадр."""
         if y is not None and any(a <= t < b and top <= y <= bottom for a, b, top, bottom in self.cards):
             return True
+        if y is not None and self.header:
+            a, b, top, bottom, words = self.header
+            # в полосе шапки нашими по ней считаются только её слова: там же бывает вывеска записи
+            if a <= t < b and top <= y <= bottom and _matches(text, words, similarity, fold_read):
+                return True
         if self._on_insert_elsewhere(t, y):
             return False
         for pool in (self._subtitle_pool(t), self._hook_pool(t)):
@@ -448,6 +454,7 @@ def read_own_text(path: Path | None, hook_window_s: float | None = None) -> OwnT
     inserts: list[tuple[float, float]] = []
     boxes: list[tuple[float, float, float, float]] = []
     cards: list[tuple[float, float, float, float]] = []
+    header = None
     try:
         if path.suffix.lower() == ".srt":
             unknown_hook_until = hook_window_s
@@ -474,13 +481,23 @@ def read_own_text(path: Path | None, hook_window_s: float | None = None) -> OwnT
                 for x in [*(doc.get("groups") or []), *([h] if isinstance(h, dict) else [])]
                 if x.get("box")
             ]
+            # всё, что прочитано внутри плашки и цифры, — наше, и над вставкой тоже
             cards = [
                 (float(c["start"]), float(c["end"]), float(c["box"][0]), float(c["box"][1]))
                 for c in doc.get("cards") or []
             ]
+            head = doc.get("header")
+            if isinstance(head, dict):
+                header = (
+                    float(head["start"]), float(head["end"]),
+                    float(head["box"][0]), float(head["box"][1]),
+                    [measure.fold(x) for x in _tokens(str(head["text"]))],
+                )  # fmt: skip
     except (OSError, ValueError, KeyError, TypeError, IndexError):
         return None
-    return OwnText(groups, hook, unknown_hook_until, tuple(inserts), tuple(boxes), tuple(cards))
+    return OwnText(
+        groups, hook, unknown_hook_until, tuple(inserts), tuple(boxes), tuple(cards), header
+    )
 
 
 def _split_lines(
@@ -590,7 +607,7 @@ class Shown:
 
 
 def read_shown(path: Path | None) -> list[Shown]:
-    """Группы, плашки, цифры и титр из `captions.json` или реплики `.srt`; нет файла или он
+    """Группы, плашки, цифры, шапка и титр из `captions.json` или реплики `.srt`; нет файла или он
     другой — пусто."""
     if path is None:
         return []
@@ -601,6 +618,8 @@ def read_shown(path: Path | None) -> list[Shown]:
             items = [(c, False) for c in doc]
         else:
             items = [(g, False) for g in [*(doc.get("groups") or []), *(doc.get("cards") or [])]]
+            if isinstance(doc.get("header"), dict):  # и пустая шапка не должна лежать на лице
+                items.append((doc["header"], False))
             if isinstance(doc.get("hook"), dict) and doc["hook"].get("text"):
                 items.append((doc["hook"], True))
         out = []

@@ -13,14 +13,12 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
+from harness.styles import CALM, Style
+
 FRAME_W = 1080
 FRAME_H = 1920
-LINE_HEIGHT = 1.15  # как `lineHeight` в `remotion/src/theme.ts`
-SIDE_PX = 80  # поля текста слева и справа (как в `TalkingHead.tsx`)
+SIDE_PX = 80  # поля текста слева и справа (как в `theme.ts`)
 TEXT_WIDTH_PX = FRAME_W - 2 * SIDE_PX
-# Замер на черновике IMG_8388 v2 (кегль 84, блок с 1289 px): рамки Vision 1286…1408 px
-TEXT_ABOVE_EM = 0.05  # рамка текста над верхом блока, доля кегля
-TEXT_BELOW_EM = 0.27  # под низом блока: хвосты букв, запятая, тень
 MARGIN_PX = 8  # зазор: лицо на перекодированном ролике гуляет на несколько пикселей
 
 BOTTOM = "под подбородком"
@@ -53,28 +51,17 @@ def closed_areas(frame: dict[str, Any], headroom: float) -> list[Area]:
     return [closed_area(f, headroom) for f in (frame["face"], *(frame.get("others") or []))]
 
 
-_WIDE = set("WMЖШЩЮЫФmwшщжюыфм@%")
-
-
-def char_em(ch: str) -> float:
-    """Ширина знака жирного шрифта в em — с запасом, чтобы строка не вылезла из поля."""
-    if ch == " ":
-        return 0.3
-    if ch.isupper():
-        return 0.98 if ch in _WIDE else 0.76
-    if ch.isalpha():
-        return 0.88 if ch in _WIDE else 0.62
-    if ch.isdigit():
-        return 0.62
-    return 0.36
-
-
-def count_lines(text: str, size: float, width: float = TEXT_WIDTH_PX) -> int:
-    """Число строк текста при переносе по словам; слово шире строки рвётся (`overflow-wrap`)."""
+def count_lines(
+    text: str, size: float, width: float | None = None, style: Style = CALM
+) -> int:
+    """Число строк текста при переносе по словам; слово шире строки рвётся (`overflow-wrap`).
+    Без `width` — ширина строки титра и субтитров: поля плашки стиля входят в `TEXT_WIDTH_PX`."""
+    if width is None:
+        width = TEXT_WIDTH_PX - 2 * style.spread_em() * size
     lines, cur = 1, 0.0
-    space = char_em(" ") * size
+    space = style.em(" ") * size
     for word in text.split():
-        w = sum(char_em(c) for c in word) * size
+        w = sum(style.em(c) for c in word) * size
         if w > width:
             extra = math.ceil(w / width) - 1
             lines += extra + (1 if cur else 0)
@@ -87,18 +74,21 @@ def count_lines(text: str, size: float, width: float = TEXT_WIDTH_PX) -> int:
     return lines
 
 
-def text_box(top: float, size: float, lines: int) -> tuple[float, float]:
-    """(верх, низ) рамки текста блока с верхом `top` px."""
-    return top - TEXT_ABOVE_EM * size, top + lines * LINE_HEIGHT * size + TEXT_BELOW_EM * size
+def text_box(top: float, size: float, lines: int, style: Style = CALM) -> tuple[float, float]:
+    """(верх, низ) рамки текста блока с верхом `top` px — с плашкой, если она есть у стиля."""
+    return (
+        top - style.above_em * size,
+        top + lines * style.line_height * size + style.below_em * size,
+    )
 
 
-def block_top(bottom_px: float, size: float, lines: int) -> float:
+def block_top(bottom_px: float, size: float, lines: int, style: Style = CALM) -> float:
     """Верх блока по отступу его низа от низа кадра (`bottomPx` в props)."""
-    return FRAME_H - bottom_px - lines * LINE_HEIGHT * size
+    return FRAME_H - bottom_px - lines * style.line_height * size
 
 
-def block_bottom_px(top: float, size: float, lines: int) -> float:
-    return FRAME_H - top - lines * LINE_HEIGHT * size
+def block_bottom_px(top: float, size: float, lines: int, style: Style = CALM) -> float:
+    return FRAME_H - top - lines * style.line_height * size
 
 
 def fits(box: tuple[float, float], areas: Iterable[Area]) -> bool:

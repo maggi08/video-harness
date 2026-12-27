@@ -29,11 +29,13 @@ from harness import (
     qa,
     request,
     sounds,
+    styles,
     timeline,
     transcribe,
     vision,
     zoom,
 )
+from harness.styles import CALM, Style
 from harness.text import code_span
 
 PAUSE_BREAK_S = 0.3  # D6: группа рвётся на паузе дольше этого или на знаке конца фразы
@@ -44,21 +46,16 @@ FRAME_W = placement.FRAME_W
 FRAME_H = placement.FRAME_H
 TEXT_WIDTH_PX = placement.TEXT_WIDTH_PX
 count_lines = placement.count_lines
-LINE_HEIGHT = placement.LINE_HEIGHT
-CAPTION_SIZE = 84
 MIN_PIECE_FRAMES = 8  # 0,27 с: короче кусок группы, отрезанный краем вставки, не показывается
-HOOK_SIZE = 76
 MIN_SIZE = 48  # ниже кегль не сжимается: дальше текст обрезается
-HOOK_HAIR_SIZE = 64  # с этого кегля титр обходит и волосы; мельче хук не работает — ложится на них
 SIZE_STEP = 4
 BOX_SHARE = 0.4  # доля высоты безопасной зоны под титр и под подпись (вместе 0,8: не сходятся)
 # Зазор текста от границы безопасной зоны считается от кегля: qa меряет рамки OCR (`.frames.json`),
 # а рамка шире глифов. Откалибровано на IMG_8388 v1: у подписи кегля 84 «отырамыз,» рамка OCR
 # выходила на 25 px ниже нижнего края блока <p> (хвосты р/у/д/щ и запятая, тень, поле рамки).
-DESCENT_EM = 0.25  # хвосты букв и запятая ниже базовой линии (р у д щ ү ң қ ғ), доля кегля
-ACCENT_EM = 0.06  # знаки над заглавными (Й, Ё, казахские Ә Ө Ү Ұ Қ Ғ Ң Һ І) выше строки, доля кегля
-OCR_PAD_EM = 0.12  # поле рамки OCR вокруг глифов, доля кегля
-SHADOW_PX = 11  # тень текста (`outline` в `remotion/src/theme.ts`): смещение 3 px и размытие 8 px
+# Числа — в стиле (`styles.py`): хвосты и запятая ниже базовой линии (`descent_em`), знаки над
+# заглавными — Й, Ё, казахские Ә Ө Ү Ұ Қ Ғ Ң Һ І (`accent_em`), поле рамки OCR (`ocr_pad_em`),
+# тень темы (`shadow_px`)
 GAP_SAFETY_PX = 12  # запас сверх расчёта
 RAMP_S = 0.15
 DUCK_DB = 15.0  # D1
@@ -178,24 +175,24 @@ def caption_words(
     return apply_names(words, req.names, similarity)
 
 
-def caption_bottom_px(size: float, zone_bottom: float) -> float:
+def caption_bottom_px(size: float, zone_bottom: float, style: Style = CALM) -> float:
     """Отступ нижнего края блока подписи от низа кадра, px: рамка OCR с хвостами букв — внутри зоны."""
-    gap = (DESCENT_EM + OCR_PAD_EM) * size + SHADOW_PX + GAP_SAFETY_PX
+    gap = (style.descent_em + style.ocr_pad_em) * size + style.shadow_px + GAP_SAFETY_PX
     return FRAME_H * (1 - zone_bottom) + gap
 
 
-def hook_top_px(size: float, zone_top: float) -> float:
+def hook_top_px(size: float, zone_top: float, style: Style = CALM) -> float:
     """Отступ верхнего края блока титра от верха кадра, px: знаки над заглавными — внутри зоны."""
-    gap = (ACCENT_EM + OCR_PAD_EM) * size + SHADOW_PX + GAP_SAFETY_PX
+    gap = (style.accent_em + style.ocr_pad_em) * size + style.shadow_px + GAP_SAFETY_PX
     return FRAME_H * zone_top + gap
 
 
-def fit_text(text: str, base: int, max_height: float) -> tuple[int, str, str | None]:
+def fit_text(text: str, base: int, max_height: float, style: Style = CALM) -> tuple[int, str, str | None]:
     """Вписывает текст в высоту `max_height`: перенос по ширине, кегль вниз до `MIN_SIZE`, иначе
     обрезка с «…». Возвращает (кегль, текст, заметка или None)."""
 
     def fits(t: str, size: int) -> bool:
-        return count_lines(t, size) * size * LINE_HEIGHT <= max_height
+        return count_lines(t, size, style=style) * size * style.line_height <= max_height
 
     size = base
     while not fits(text, size) and size - SIZE_STEP >= MIN_SIZE:
@@ -225,6 +222,7 @@ def layout_groups(
     max_height: float = BOX_SHARE * 0.6 * FRAME_H,
     notes: list[str] | None = None,
     zone_bottom: float = 0.75,
+    style: Style = CALM,
 ) -> list[dict[str, Any]]:
     """Группы по 1–4 слова: `{"startFrame", "endFrame", "fontSize", "bottomPx", "words": [{"text", "startFrame"}]}`.
 
@@ -240,7 +238,7 @@ def layout_groups(
         segments[-1].append(w)
     chunks: list[tuple[list[dict[str, Any]], bool]] = []  # (слова, за группой пауза или конец)
     for seg in segments:
-        parts = one_line_chunks(seg)
+        parts = one_line_chunks(seg, style)
         chunks += [(part, g == len(parts) - 1) for g, part in enumerate(parts)]
     groups: list[dict[str, Any]] = []
     prev_end = 0
@@ -260,7 +258,7 @@ def layout_groups(
         for i in range(len(frames) - 2, -1, -1):
             frames[i] = min(frames[i], frames[i + 1] - 1)  # не дальше конца группы
         texts = [w["w"] for w in chunk]
-        size, fitted, note = fit_text(" ".join(texts), CAPTION_SIZE, max_height)
+        size, fitted, note = fit_text(" ".join(texts), style.caption_size, max_height, style)
         if fitted != " ".join(texts):  # обрезано: оставляем показанные слова
             parts = fitted.split()
             texts, frames = parts, frames[: len(parts)]
@@ -271,7 +269,7 @@ def layout_groups(
                 "startFrame": start,
                 "endFrame": end,
                 "fontSize": size,
-                "bottomPx": round(caption_bottom_px(size, zone_bottom), 1),
+                "bottomPx": round(caption_bottom_px(size, zone_bottom, style), 1),
                 "words": [{"text": t, "startFrame": f} for t, f in zip(texts, frames, strict=True)],
             }
         )
@@ -279,9 +277,9 @@ def layout_groups(
     return groups
 
 
-def one_line_chunks(seg: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+def one_line_chunks(seg: list[dict[str, Any]], style: Style = CALM) -> list[list[dict[str, Any]]]:
     """Фраза, поделённая поровну на наименьшее число групп по 1–`MAX_WORDS` слов, каждая из
-    которых умещается в одну строку кеглем `CAPTION_SIZE`.
+    которых умещается в одну строку кеглем подписи стиля.
 
     Подпись растёт вверх от нижней границы зоны (`caption_bottom_px`), поэтому вторая строка
     поднимается на лицо говорящего; в одну строку подпись стоит под подбородком. Слово шире строки
@@ -293,7 +291,11 @@ def one_line_chunks(seg: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
             size = base + (1 if g < extra else 0)
             parts.append(seg[pos : pos + size])
             pos += size
-        if all(len(p) == 1 or count_lines(" ".join(w["w"] for w in p), CAPTION_SIZE) == 1 for p in parts):
+        if all(
+            len(p) == 1
+            or count_lines(" ".join(w["w"] for w in p), style.caption_size, style=style) == 1
+            for p in parts
+        ):
             return parts
     return [[w] for w in seg]
 
@@ -333,9 +335,10 @@ def hook_note(own: str | None, words: list[dict[str, Any]], shown: str | None = 
 # --- место текста относительно лица --------------------------------------------------------------
 
 
-def _hook_box(hook: dict[str, Any], zone_top: float) -> tuple[float, float]:
+def _hook_box(hook: dict[str, Any], zone_top: float, style: Style = CALM) -> tuple[float, float]:
     size = hook["fontSize"]
-    return placement.text_box(hook_top_px(size, zone_top), size, count_lines(hook["text"], size))
+    lines = count_lines(hook["text"], size, style=style)
+    return placement.text_box(hook_top_px(size, zone_top, style), size, lines, style)
 
 
 def shrink_hook(
@@ -344,12 +347,13 @@ def shrink_hook(
     hair: list[placement.Area],
     forehead: list[placement.Area],
     usual: list[placement.Area] | None = None,
+    style: Style = CALM,
 ) -> str | None:
     """Кегль титра и заметка о нём. `hair` — области лица с волосами, `forehead` — от лба (их
     проверяет приёмка), обе по всем замерам под титром; `usual` — от лба только на кадрах, что
     смотрит приёмка.
 
-    Берётся наибольший кегль не меньше `HOOK_HAIR_SIZE`, не задевающий волосы; если такого нет —
+    Берётся наибольший кегль не меньше `hair_size` стиля, не задевающий волосы; если такого нет —
     наибольший, не задевающий лоб. Если лоб не обойти по всем замерам, но можно по кадрам приёмки,
     берётся самый мелкий из таких (заезжает меньше всего). Не выходит и так — кегль остаётся.
     """
@@ -357,14 +361,14 @@ def shrink_hook(
     sizes = range(size, MIN_SIZE - 1, -SIZE_STEP)
 
     def clear(value: int, where: list[placement.Area]) -> bool:
-        return placement.fits(_hook_box({**hook, "fontSize": value}, zone_top), where)
+        return placement.fits(_hook_box({**hook, "fontSize": value}, zone_top, style), where)
 
     def use(value: int) -> str:
-        hook.update(fontSize=value, topPx=round(hook_top_px(value, zone_top), 1))
+        hook.update(fontSize=value, topPx=round(hook_top_px(value, zone_top, style), 1))
         return f"кегль {size} → {value} px"
 
     for value in sizes:
-        if value >= HOOK_HAIR_SIZE and clear(value, hair):
+        if value >= style.hair_size and clear(value, hair):
             note = use(value)
             return None if value == size else f"{note}, чтобы не закрыть лицо и волосы"
     for value in sizes:
@@ -390,6 +394,7 @@ def place_captions(
     zone: dict[str, Any],
     headroom: float,
     forehead: float,
+    style: Style = CALM,
 ) -> tuple[list[dict[str, Any]], list[placement.Place], list[tuple[int, int]]]:
     """Ставит группы субтитров мимо лица. Возвращает (группы, места по кадрам, скрытые отрезки).
 
@@ -409,22 +414,22 @@ def place_captions(
     in_title = {n for n in hair if n < hook_end}
 
     def lines(group: dict[str, Any]) -> int:
-        return count_lines(" ".join(w["text"] for w in group["words"]), group["fontSize"])
+        return count_lines(" ".join(w["text"] for w in group["words"]), group["fontSize"], style=style)
 
     def envelope(top_of: Any) -> tuple[float, float]:
-        boxes = [placement.text_box(top_of(g), g["fontSize"], lines(g)) for g in groups]
+        boxes = [placement.text_box(top_of(g), g["fontSize"], lines(g), style) for g in groups]
         return min(b[0] for b in boxes), max(b[1] for b in boxes)
 
     def low(g: dict[str, Any]) -> float:
-        return placement.block_top(g["bottomPx"], g["fontSize"], lines(g))
+        return placement.block_top(g["bottomPx"], g["fontSize"], lines(g), style)
 
     def high(g: dict[str, Any]) -> float:
-        return hook_top_px(g["fontSize"], zone["top"])
+        return hook_top_px(g["fontSize"], zone["top"], style)
 
     def under(g: dict[str, Any]) -> float:
         assert hook is not None
-        title_bottom = _hook_box(hook, zone["top"])[1]
-        return title_bottom + placement.MARGIN_PX + placement.TEXT_ABOVE_EM * g["fontSize"]
+        title_bottom = _hook_box(hook, zone["top"], style)[1]
+        return title_bottom + style.title_gap_px + style.above_em * g["fontSize"]
 
     if not groups:
         return [], [], []
@@ -478,7 +483,7 @@ def place_captions(
             if name != placement.BOTTOM:
                 below = name in (placement.UNDER_TITLE, placement.UNDER_TITLE_HAIR)
                 top = under(group) if below else high(group)
-                piece["bottomPx"] = round(placement.block_bottom_px(top, size, n), 1)
+                piece["bottomPx"] = round(placement.block_bottom_px(top, size, n, style), 1)
             out.append(piece)
     shown_places = [placement.Place(*span) for span in merged if span[2] is not None]
     return out, shown_places, hidden
@@ -490,6 +495,7 @@ def over_inserts(
     spans: list[tuple[int, int]],
     plates: list[tuple[int, int]] | None = None,
     layer: list[dict[str, Any]] | None = None,
+    style: Style = CALM,
 ) -> list[dict[str, Any]]:
     """D10д: над вставкой (`spans`) головы не видно — там группы `groups` стоят внизу зоны, как
     разложены; вне вставок — как их поставил `place_captions` (`placed`). Пока на экране плашка
@@ -507,7 +513,7 @@ def over_inserts(
         return [{**item, "startFrame": a, "endFrame": b} for a, b in parts if a < b]
 
     def spot(piece: dict[str, Any]) -> tuple[Any, ...]:
-        backed = "plate" in plate_captions([piece], layer or [])[0]
+        backed = "plate" in plate_captions([piece], layer or [], style)[0]
         return piece.get("place"), piece["bottomPx"], backed
 
     out: list[dict[str, Any]] = []
@@ -562,7 +568,9 @@ def places_under_inserts(
     return out, [x for span in hidden for x in clip(*span)]
 
 
-def plate_captions(groups: list[dict[str, Any]], layer: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def plate_captions(
+    groups: list[dict[str, Any]], layer: list[dict[str, Any]], style: Style = CALM
+) -> list[dict[str, Any]]:
     """Группам, которые ложатся на скриншот (в конце наезда), — плашка под текстом: буквы страницы
     мешают читать."""
 
@@ -571,7 +579,7 @@ def plate_captions(groups: list[dict[str, Any]], layer: list[dict[str, Any]]) ->
             return False
         box, zoom_to = shot["box"], shot["zoomTo"]
         top = box["top"] + shot.get("zoomOrigin", 0.5) * box["height"] * (1 - zoom_to)
-        a, b = (y * FRAME_H for y in _box_share(group))
+        a, b = (y * FRAME_H for y in _box_share(group, style))
         return a < top + box["height"] * zoom_to and b > top
 
     shots = [i for i in layer if i["media"] == "screenshot"]
@@ -717,29 +725,29 @@ def card_layer(
     hook: dict[str, Any] | None,
     tolerances: dict[str, Any],
     fps: int,
+    style: Style = CALM,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Слой `cards` таймлайна и строки отчёта. `faces` — лица на базовой картинке (плашка идёт на
-    общем плане, поэтому наезды их не сдвигают), `hook` — титр после раскладки."""
+    общем плане, поэтому наезды их не сдвигают), `hook` — титр после раскладки. Верх зоны в
+    `tolerances` — уже под шапкой, если она есть."""
     zone = tolerances["safe_zone"]
     zone_top, zone_bottom = (float(zone[k]) * FRAME_H for k in ("top", "bottom"))
     face = tolerances["face"]
-    captions_top = placement.block_top(
-        caption_bottom_px(CAPTION_SIZE, zone["bottom"]), CAPTION_SIZE, 1
-    )
+    captions_top = _captions_top(zone["bottom"], style)
     out, notes = [], []
     for p in planned:
         item = p.insert
         if item.kind in inserts.MEDIA:
             continue
         under = hook is not None and p.start < hook["endFrame"]
-        title = _hook_box(hook, zone["top"]) if hook and under else None
+        title = _hook_box(hook, zone["top"], style) if hook and under else None
         when = qa.span(p.start / fps, p.end / fps)
         if item.kind == inserts.PLATE:
             assert item.text is not None
             seen = [f for f in faces if p.start <= f["frame"] < p.end]
             drawn, where, covers = cards.plate_layout(
                 item.text, seen, title, zone_top, zone_bottom,
-                float(face["headroom"]), float(face["forehead"]),
+                float(face["headroom"]), float(face["forehead"]), style,
             )  # fmt: skip
             text = item.text
             notes.append(f"Плашка {code_span(text, 60)}, {when}: {where}")
@@ -755,7 +763,7 @@ def card_layer(
                 top = max(top, title[1] + placement.MARGIN_PX + cards.PLATE_GAP_PX)
             drawn = cards.digit_layout(
                 item.value, item.caption, p.end - p.start, fps, top,
-                captions_top - cards.PLATE_GAP_PX,
+                captions_top - cards.PLATE_GAP_PX, style,
             )  # fmt: skip
             text = " ".join(x for x in (item.value, item.caption) if x)
             notes.append(f"Цифра {code_span(item.value, 40)}, {when}")
@@ -764,6 +772,12 @@ def card_layer(
              "text": text, **drawn}
         )  # fmt: skip
     return out, notes
+
+
+def _captions_top(zone_bottom: float, style: Style) -> float:
+    """Верх блока подписи в одну строку внизу зоны, px: ниже него цифры и скриншоты не заходят."""
+    size = style.caption_size
+    return placement.block_top(caption_bottom_px(size, zone_bottom, style), size, 1, style)
 
 
 def sound_layer(
@@ -919,10 +933,15 @@ def render(
         "--color-space=bt709",
         "--log=warn",
     ]
+    _remotion(paths, cmd[2:], dest, "рендер Remotion")
+
+
+def _remotion(paths: dict[str, Any], args: list[str], dest: Path, what: str) -> None:
+    """`npx remotion <args>` в `remotion/`; нет файла `dest` или код не 0 — `AssembleError`."""
     env = audio.ffmpeg_env(paths)
     try:
         proc = subprocess.run(
-            cmd,
+            ["npx", "remotion", *args],
             cwd=remotion_dir(paths),
             env=env,
             capture_output=True,
@@ -932,10 +951,32 @@ def render(
             stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise AssembleError(f"рендер Remotion не отработал: {exc}") from exc
+        raise AssembleError(f"{what} не отработал: {exc}") from exc
     if proc.returncode != 0 or not dest.is_file():
         tail = (proc.stderr or proc.stdout).strip().splitlines()[-3:]
-        raise AssembleError(f"рендер Remotion: код {proc.returncode}: {' | '.join(tail)[:400]}")
+        raise AssembleError(f"{what}: код {proc.returncode}: {' | '.join(tail)[:400]}")
+
+
+def stills(
+    paths: dict[str, Any], doc: dict[str, Any], video: Path, numbers: list[int], work: Path,
+    scale: float = 0.4,
+) -> list[Path]:  # fmt: skip
+    """Кадры `numbers` ролика из таймлайна (`remotion still`) без полного рендера."""
+    public = make_public(doc, video, work)
+    props_file = work / "props.json"
+    props_file.write_text(json.dumps(timeline.props(doc), ensure_ascii=False), encoding="utf-8")
+    out = []
+    for n in numbers:
+        dest = work / f"still-{n}.png"
+        _remotion(
+            paths,
+            ["still", "src/index.ts", COMPOSITION, str(dest), f"--props={props_file}",
+             f"--public-dir={public}", f"--frame={n}", f"--scale={scale:g}", "--log=warn"],
+            dest,
+            "кадр Remotion",
+        )  # fmt: skip
+        out.append(dest)
+    return out
 
 
 def normalize(
@@ -1033,11 +1074,11 @@ def normalize_measured(
     )
 
 
-def _box_share(group: dict[str, Any]) -> list[float]:
+def _box_share(group: dict[str, Any], style: Style = CALM) -> list[float]:
     """Рамка текста группы по раскладке, доли высоты: `qa` проверяет по ней и то, что не прочитала."""
     size = group["fontSize"]
-    n = count_lines(" ".join(w["text"] for w in group["words"]), size)
-    box = placement.text_box(placement.block_top(group["bottomPx"], size, n), size, n)
+    n = count_lines(" ".join(w["text"] for w in group["words"]), size, style=style)
+    box = placement.text_box(placement.block_top(group["bottomPx"], size, n, style), size, n, style)
     return [round(y / FRAME_H, 4) for y in box]
 
 
@@ -1047,6 +1088,7 @@ def render_report(res: dict[str, Any]) -> str:
         "# Отчёт сборки",
         "",
         f"- Режим: {res['mode']}",
+        f"- Стиль: {res['style']}",
         (
             f"- Ролик: {res['reel']}, {res['width']}×{res['height']}, {res['fps']:g} кадров/с, "
             f"{res['duration_s']:.2f} с (нарезка {res['rough_duration_s']:.2f} с)"
@@ -1062,13 +1104,8 @@ def render_report(res: dict[str, Any]) -> str:
             f"проходов нормализации {res['loudness_passes']}"
         ),
     ]
-    lines += [f"- {n}" for n in res.get("mode_notes") or []]
-    lines += [f"- {n}" for n in res.get("insert_notes") or []]
     lines += [f"- Выравнивание громкости: {n}" for n in res.get("leveled") or []]
-    lines += [f"- Вписывание текста: {n}" for n in res["notes"]]
-    lines += [f"- Место субтитров: {n}" for n in res["place_notes"]]
-    if res["hook_note"]:
-        lines.append(f"- Хук: {res['hook_note']}")
+    lines += [f"- {n}" for n in layout_notes(res)]
     if res["timeline_note"]:
         lines.append(f"- Таймлайн: {res['timeline_note']}")
     if not res["verified"]:
@@ -1077,6 +1114,67 @@ def render_report(res: dict[str, Any]) -> str:
             "(только паузы, `captions.json: verified=false`)"
         )
     return "\n".join(lines) + "\n"
+
+
+def layout_notes(res: dict[str, Any]) -> list[str]:
+    """Что раскладка говорит о тексте и вставках: одни и те же строки в отчёте сборки и в
+    `reel styles`."""
+    return [
+        *(res.get("style_notes") or []),
+        *(res.get("mode_notes") or []),
+        *(res.get("insert_notes") or []),
+        *(f"Вписывание текста: {n}" for n in res["notes"]),
+        *(f"Место субтитров: {n}" for n in res["place_notes"]),
+        *([f"Хук: {res['hook_note']}"] if res["hook_note"] else []),
+    ]
+
+
+def choose_header(
+    title: str | None,
+    zone_top: float,
+    style: Style,
+    brow: list[placement.Area],
+    lay_out: Any,
+    short_of_room: Any,
+) -> tuple[dict[str, Any] | None, tuple[Any, ...], list[str]]:
+    """(шапка или None, раскладка под ней, строки отчёта). Ступени: строка названия с полосой, одна
+    полоса, ничего — берётся первая, что не ложится на лоб (`brow`) и ничего не отнимает у текста
+    против раскладки без шапки (`lay_out(None)`, `short_of_room`). `zone_top` — px."""
+    full, cut_note = cards.header_layout(title, zone_top, style)
+    bare = lay_out(None)
+    without = short_of_room(None, bare)
+    tiers = [full, *([cards.header_layout(None, zone_top, style)[0]] if full["text"] else [])]
+    refused: list[str] = []
+    for head in tiers:
+        laid = lay_out(head)
+        lost = short_of_room(head, laid) - without
+        row = "строка названия" if head["text"] else "полоса прогресса"
+        if not placement.fits((head["box"][0], head["box"][1]), brow):
+            refused.append(f"{row} легла бы на лицо")
+        elif lost:
+            what = ", ".join(sorted({what for what, _ in lost}))
+            refused.append(f"{row} отнимает место {what}")
+        elif not refused:
+            return head, laid, [f"Шапка: {cut_note}"] if cut_note else []
+        else:
+            note = "Шапка: названия нет, оставлена только полоса прогресса: над головой тесно, "
+            return head, laid, [note + refused[0]]
+    return None, bare, [f"Шапка не показана: над головой тесно, {'; '.join(refused)}"]
+
+
+def make_public(doc: dict[str, Any], video: Path, work: Path) -> Path:
+    """Временная public-папка Remotion с файлами таймлайна."""
+    props = timeline.props(doc)
+    public = work / "public"
+    public.mkdir()
+    transcribe.link_or_copy(video, public / props["videoSrc"])
+    for n, item in enumerate(doc["layers"]["inserts"]):
+        transcribe.link_or_copy(Path(item["file"]), public / timeline.insert_name(n, item))
+    for name, file in {timeline.sound_name(x): x["file"] for x in doc["layers"]["sounds"]}.items():
+        transcribe.link_or_copy(Path(file), public / name)
+    if props["music"] is not None:
+        transcribe.link_or_copy(Path(doc["layers"]["music"]["file"]), public / props["music"]["src"])
+    return public
 
 
 def render_timeline(
@@ -1093,15 +1191,7 @@ def render_timeline(
     Негодный таймлайн — `timeline.TimelineError` до рендера.
     """
     props = timeline.props(doc)
-    public = work / "public"
-    public.mkdir()
-    transcribe.link_or_copy(video, public / props["videoSrc"])
-    for n, item in enumerate(doc["layers"]["inserts"]):
-        transcribe.link_or_copy(Path(item["file"]), public / timeline.insert_name(n, item))
-    for name, file in {timeline.sound_name(x): x["file"] for x in doc["layers"]["sounds"]}.items():
-        transcribe.link_or_copy(Path(file), public / name)
-    if props["music"] is not None:
-        transcribe.link_or_copy(Path(doc["layers"]["music"]["file"]), public / props["music"]["src"])
+    public = make_public(doc, video, work)
     rendered = work / "render.mp4"
     render(paths, props, public, rendered, work)
     if not probe.probe(paths, rendered)["has_audio"]:
@@ -1112,6 +1202,16 @@ def render_timeline(
     return passes, leveled
 
 
+def video_copy(video: Path, work: Path, keep: Path | None) -> Path:
+    """Кроп 9:16 лежит во временной папке раскладки: после неё нужна его копия в `keep`."""
+    if video.parent != work:
+        return video
+    assert keep is not None
+    dest = keep / video.name
+    transcribe.link_or_copy(video, dest)
+    return dest
+
+
 def run_assemble(
     paths: dict[str, Any],
     cut_dir: Path,
@@ -1120,11 +1220,17 @@ def run_assemble(
     req: request.Request | None = None,
     work_root: Path | None = None,
     cache_dir: Path | None = None,
+    draft_only: bool = False,
+    seen_faces: dict[Any, Any] | None = None,
 ) -> dict[str, Any]:
     """Весь `assemble`. `cut_dir` — папка `harness cut`; `out` — путь `reel.mp4` (по умолчанию в ней).
 
     В «динамике» вставки берутся из `inserts.yaml` в папке заявки; приведённые копии их файлов —
-    в `cache_dir` (по умолчанию `<папка нарезки>/inserts-cache`)."""
+    в `cache_dir` (по умолчанию `<папка нарезки>/inserts-cache`).
+
+    `draft_only` — только раскладка, без рендера и без записи в папку ролика: {"doc": таймлайн,
+    "video": базовая картинка, "notes"} (`reel styles`). `seen_faces` — кэш лиц между такими
+    вызовами: кадры у стилей одни и те же."""
     req = req or request.Request()
     if found := request.choice_problems(req):
         raise AssembleError("; ".join(found))
@@ -1143,8 +1249,12 @@ def run_assemble(
     fps = int(fmt["fps"])
     zone = tolerances["safe_zone"]
     similarity = float(tolerances["subtitles"]["name_similarity"])
+    style = styles.of(req.style)
+    if problem := styles.font_problem(style):
+        raise AssembleError(problem)
     reel = (out or cut_dir / "reel.mp4").expanduser().resolve()
-    reel.parent.mkdir(parents=True, exist_ok=True)
+    if not draft_only:
+        reel.parent.mkdir(parents=True, exist_ok=True)
 
     info = probe.probe(paths, rough)
     total = round(info["duration_s"] * fps)
@@ -1152,11 +1262,11 @@ def run_assemble(
     words = caption_words(req, doc, similarity)
     box = BOX_SHARE * (zone["bottom"] - zone["top"]) * FRAME_H
     notes: list[str] = []
-    groups = layout_groups(words, fps, total, box, notes, zone["bottom"])
+    groups = layout_groups(words, fps, total, box, notes, zone["bottom"], style)
     hook_text = req.hook if req.hook is not None else auto_hook(spoken)
     hook = None
     if hook_text:
-        size, hook_text, note = fit_text(hook_text, HOOK_SIZE, box)
+        size, hook_text, note = fit_text(hook_text, style.hook_size, box, style)
         if note:
             notes.append(f"титр: {note}")
         window = round(float(tolerances["hook"]["window_s"]) * fps)
@@ -1164,7 +1274,7 @@ def run_assemble(
             "text": hook_text,
             "endFrame": min(window, total),
             "fontSize": size,
-            "topPx": round(hook_top_px(size, zone["top"]), 1),
+            "topPx": round(hook_top_px(size, zone["top"], style), 1),
         }
     language = req.language or doc.get("language")
     # режим решает `cut` (`full` в words.cut.json); без него (старая папка) — по языку и порогам
@@ -1178,7 +1288,7 @@ def run_assemble(
         if req.mode != request.MODE_DYNAMIC:
             insert_notes = [f"{inserts.FILE_NAME} не читается: режим «{req.mode}»"]
         else:
-            items = inserts.load(paths, req.base, max_s)
+            items = inserts.load(paths, req.base, max_s, style)
             planned, lost, insert_notes = place_inserts(paths, cut_dir, items, tolerances)
             insert_notes += [f"Вставка не поставлена: {x}" for x in lost]
     if req.mode == request.MODE_DYNAMIC and not planned and not lost:
@@ -1197,15 +1307,13 @@ def run_assemble(
                 raise AssembleError(f"музыка {req.music} не найдена")
             keyframes = duck_keyframes(speech_intervals(spoken), info["duration_s"])
             music = (req.music.resolve(), music_gain(keyframes))
-        captions_top = placement.block_top(
-            caption_bottom_px(CAPTION_SIZE, zone["bottom"]), CAPTION_SIZE, 1
-        )
-        insert_layer, made = inserts.layer(
-            paths, media, cache_dir or cut_dir / "inserts-cache", work, fps, max_s,
-            zone["top"], captions_top,
-            (hook["endFrame"], _hook_box(hook, zone["top"])[1]) if hook else None,
-        )  # fmt: skip
-        insert_notes += made
+        # шапка стоит у верха зоны, остальной текст и скриншоты считают верхом зоны её низ
+        head = cards.header_layout(req.title, zone["top"] * FRAME_H, style)[0] if style.header else None
+
+        def zone_of(header: dict[str, Any] | None) -> dict[str, Any]:
+            if header is None:
+                return zone
+            return {**zone, "top": (header["box"][1] + placement.MARGIN_PX) / FRAME_H}
         # 1. лицо на кадрах базовой картинки и место текста
         face = tolerances["face"]
         usual = vision.sample_numbers(
@@ -1222,34 +1330,77 @@ def run_assemble(
         numbers = sorted({*usual, *dense, *edges})
         faces, status, reason = [], "ok", None
         try:
-            faces = vision.video_frames(paths, video, numbers, work)
+            key = (str(video), tuple(numbers))
+            if seen_faces is not None and key in seen_faces:
+                faces = seen_faces[key]
+            else:
+                faces = vision.video_frames(paths, video, numbers, work)
+                if seen_faces is not None:
+                    seen_faces[key] = faces
         except vision.VisionError as exc:
             status, reason = "failed", str(exc)
         if status == "ok" and not any(f["face"] for f in faces):
             status = "none"
         headroom, forehead = float(face["headroom"]), float(face["forehead"])
 
-        def lay_out(seen: list[dict[str, Any]]) -> tuple[Any, ...]:
-            """Титр и субтитры мимо лиц `seen`: (титр, заметки о нём, группы, места, скрытое). Под
-            вставкой лица не видно: те кадры не в счёт; под плашкой субтитров нет, её кадры
-            спрашиваются только для титра."""
+        def lay_out(seen: list[dict[str, Any]], header: dict[str, Any] | None) -> tuple[Any, ...]:
+            """Титр и субтитры мимо лиц `seen` под шапкой `header`: (титр, заметки о нём, группы,
+            места, скрытое). Под вставкой лица не видно: те кадры не в счёт; под плашкой субтитров
+            нет, её кадры спрашиваются только для титра."""
             visible = [f for f in seen if not timeline.covered(spans, f["frame"])]
+            area = zone_of(header)
             title, fit = dict(hook) if hook else None, []
             if title:
+                title["topPx"] = round(hook_top_px(title["fontSize"], area["top"], style), 1)
                 window = [f for f in visible if f["frame"] < title["endFrame"]]
                 hair = [a for f in window for a in placement.closed_areas(f, headroom)]
                 brow = [a for f in window for a in placement.closed_areas(f, forehead)]
                 sampled = [
                     a for f in window if f["frame"] in usual for a in placement.closed_areas(f, forehead)
                 ]
-                if hair and (note := shrink_hook(title, zone["top"], hair, brow, sampled)):
+                if hair and (note := shrink_hook(title, area["top"], hair, brow, sampled, style)):
                     fit.append(f"титр: {note}")
             placed_groups, places, hidden = place_captions(
                 groups, title, [f for f in visible if not timeline.covered(plates, f["frame"])],
-                segments, zone, headroom, forehead,
+                segments, area, headroom, forehead, style,
             )  # fmt: skip
-            shown = over_inserts(groups, placed_groups, spans, plates, insert_layer)
-            return title, fit, shown, places, hidden
+            return title, fit, placed_groups, places, hidden
+
+        def short_of_room(
+            seen: list[dict[str, Any]], header: dict[str, Any] | None, laid: tuple[Any, ...]
+        ) -> set[tuple[str, Any]]:
+            """Что при такой раскладке не поместилось мимо лица: кадры субтитров (на лице или
+            скрыты), титр, плашки (по строкам отчёта о них)."""
+            title, _, _, places, hidden = laid
+            visible = [f for f in seen if not timeline.covered(spans, f["frame"])]
+            off = [*((p.start, p.end) for p in places if p.covers), *hidden]
+            out = {
+                ("субтитрам", n)
+                for a, b in off for n in range(a, b)
+                if not timeline.covered(spans, n) and not timeline.covered(plates, n)
+            }  # fmt: skip
+            area = zone_of(header)
+            if title:
+                brow = [
+                    a for f in visible if f["frame"] < title["endFrame"]
+                    for a in placement.closed_areas(f, forehead)
+                ]  # fmt: skip
+                hair = [
+                    a for f in visible if f["frame"] < title["endFrame"]
+                    for a in placement.closed_areas(f, headroom)
+                ]  # fmt: skip
+                box = _hook_box(title, area["top"], style)
+                if not placement.fits(box, brow):
+                    out.add(("титру", 0))
+                # мельче — не потеря, а на волосах вместо свободного места над ними — потеря
+                if not placement.fits(box, hair):
+                    out.add(("титру (ляжет на волосы)", 0))
+            _, plate_notes = card_layer(
+                [p for p in planned if p.insert.kind == inserts.PLATE], faces, title,
+                {**tolerances, "safe_zone": area}, fps, style,
+            )  # fmt: skip
+            out |= {("плашке", x) for x in plate_notes if "закрывает лицо" in x}
+            return out
 
         shots, mode_notes, seen = [], [], faces
         if req.mode == request.MODE_DYNAMIC and status == "failed":
@@ -1259,15 +1410,39 @@ def run_assemble(
             # раскладка без наездов говорит, где субтитры: от этого зависит опорная точка (D8а)
             shots, mode_notes = plan_zooms(
                 tolerances, fps, total, segments, spoken,
-                [f for f in faces if not timeline.covered(spans, f["frame"])], lay_out(faces)[3], spans,
-                plates,
+                [f for f in faces if not timeline.covered(spans, f["frame"])], lay_out(faces, head)[3],
+                spans, plates,
             )  # fmt: skip
             seen = zoom.zoomed_faces(faces, shots)
-        hook, fit, shown, places, hidden = lay_out(seen)
+        style_notes: list[str] = []
+        if head is None:
+            laid = lay_out(seen, None)
+        else:  # субтитры и титр важнее шапки
+            brow = [
+                a for f in seen if not timeline.covered(spans, f["frame"])
+                for a in placement.closed_areas(f, forehead)
+            ]  # fmt: skip
+            head, laid, style_notes = choose_header(
+                req.title, zone["top"] * FRAME_H, style, brow,
+                lambda header: lay_out(seen, header),
+                lambda header, found: short_of_room(seen, header, found),
+            )  # fmt: skip
+        area = zone_of(head)
+        hook, fit, placed_groups, places, hidden = laid
+        insert_layer, made = inserts.layer(
+            paths, media, cache_dir or cut_dir / "inserts-cache", work, fps, max_s,
+            area["top"], _captions_top(zone["bottom"], style),
+            (hook["endFrame"], _hook_box(hook, area["top"], style)[1]) if hook else None,
+            header=head is not None,
+        )  # fmt: skip
+        insert_notes += made
         notes += fit
-        shown = plate_captions(shown, insert_layer)
+        shown = over_inserts(groups, placed_groups, spans, plates, insert_layer, style)
+        shown = plate_captions(shown, insert_layer, style)
         places, hidden = places_under_inserts(places, hidden, spans, total, plates)
-        card_items, card_notes = card_layer(planned, faces, hook, tolerances, fps)
+        card_items, card_notes = card_layer(
+            planned, faces, hook, {**tolerances, "safe_zone": area}, fps, style
+        )
         sound_items: list[dict[str, Any]] = []
         sound_notes: list[str] = []
         if req.sounds_on:
@@ -1283,7 +1458,8 @@ def run_assemble(
         doc_timeline = timeline.build(
             fps=fps, width=FRAME_W, height=FRAME_H, total_frames=total, base=rough, crop=crop,
             clips=clips, groups=shown, hook=hook, music=music, mode=req.mode, zooms=shots,
-            inserts=insert_layer, lost=lost, cards=card_items, sounds=sound_items,
+            inserts=insert_layer, lost=lost, cards=card_items, sounds=sound_items, style=style,
+            header=None if head is None else {**head, "startFrame": 0, "endFrame": total},
             face={
                 "status": status, "reason": reason, "headroom": headroom, "forehead": forehead,
                 "frames": [
@@ -1297,6 +1473,17 @@ def run_assemble(
                 for p in places
             ],
         )  # fmt: skip
+        text_notes = {
+            "style_notes": style_notes,
+            "mode_notes": mode_notes,
+            "insert_notes": insert_notes,
+            "notes": notes,
+            "place_notes": place_notes(status, reason, places, hidden, fps) if groups or hook else [],
+            "hook_note": hook_note(req.hook, spoken, hook_text) if hook else None,
+        }
+        if draft_only:
+            video = video_copy(video, work, work_root)
+            return {"doc": doc_timeline, "video": video, "notes": layout_notes(text_notes)}
         timeline_path = reel.parent / timeline.FILE_NAME
         timeline.save(doc_timeline, timeline_path)
         # 3. props из таймлайна, 4. рендер и громкость
@@ -1316,17 +1503,28 @@ def run_assemble(
                 "start": round(g["startFrame"] / fps, 3),
                 "end": round(g["endFrame"] / fps, 3),
                 "text": " ".join(w["text"] for w in g["words"]),
-                "box": _box_share(g),
+                "box": _box_share(g, style),
             }
             for g in shown
         ],
         "hook": (
             {
                 "text": hook_text, "start": 0.0, "end": round(hook["endFrame"] / fps, 3),
-                "box": [round(y / FRAME_H, 4) for y in _hook_box(hook, zone["top"])],
+                "box": [round(y / FRAME_H, 4) for y in _hook_box(hook, area["top"], style)],
             }
             if hook
             else None
+        ),
+        # шапка: тоже наш текст, весь ролик
+        **(
+            {
+                "header": {
+                    "text": head["text"], "start": 0.0, "end": round(total / fps, 3),
+                    "box": [round(y / FRAME_H, 4) for y in head["box"]],
+                }
+            }
+            if head
+            else {}
         ),
         # где головы не видно (`qa`: лицо там не проверяется, чужой текст — на вставке)
         **({"inserts": [{"start": a / fps, "end": b / fps} for a, b in spans]} if spans else {}),
@@ -1363,16 +1561,13 @@ def run_assemble(
         "subtitles_mode": req.subtitles_mode,
         "caption_words": len(words),
         "groups": len(shown),
-        "place_notes": place_notes(status, reason, places, hidden, fps) if groups or hook else [],
-        "hook_note": hook_note(req.hook, spoken, hook_text) if hook else None,
+        **text_notes,
         "hook": hook_text,
         "music": req.music.name if req.music else None,
         "language": language,
         "verified": verified,
-        "notes": notes,
         "mode": req.mode,
-        "mode_notes": mode_notes,
-        "insert_notes": insert_notes,
+        "style": style.name,
         "lost": lost,
         "loudness_passes": passes,
         "leveled": leveled,

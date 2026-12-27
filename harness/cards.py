@@ -2,7 +2,7 @@
 
 Только числа и строки: по ним рисует `remotion/src/Cards.tsx`, цвета и шрифт — в `theme.ts`.
 Переносы делаются здесь: по ним известна высота блока, а значит — где он встанет и не заденет ли
-лицо. Ширины знаков — под Helvetica Neue (`placement.char_em`).
+лицо. Ширины знаков, кегли и высоты строк — из стиля (`styles.py`).
 """
 
 from __future__ import annotations
@@ -13,14 +13,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from harness import placement
+from harness.styles import CALM, Style
 
 SIZE_STEP = 4
 MIN_SIZE = 48  # мельче с телефона не читается
-PLATE_SIZE = 72
 PLATE_MAX_LINES = 3
 PLATE_PAD_X = 44
 PLATE_PAD_Y = 30
-PLATE_LINE = 1.2
 PLATE_TEXT_W = placement.FRAME_W - 2 * placement.SIDE_PX - 2 * PLATE_PAD_X
 # от границы безопасной зоны: плашка въезжает снизу на 24 px и отбрасывает тень
 PLATE_GAP_PX = 36
@@ -30,14 +29,12 @@ AFFIX_SHARE = 0.55  # единица и знаки вокруг числа ме�
 NUMBER_LINE = 1.1
 DIGIT_WIDTH = 920
 DIGIT_GAP = 40
-DIGIT_CAPTION_SIZE = 68
 DIGIT_CAPTION_LINES = 3
-DIGIT_LINE = 1.2
+# диапазон не считается и длиннее числа: ему можно мельче, но всё ещё вдвое крупнее субтитров
+RANGE_MIN = 96
 COUNT_S = 1.5  # дольше счёт не идёт
 HOLD_S = 0.5  # столько в конце стоит значение из файла (AC-5.2)
 
-_WIDE_SIGNS = set("%@‰№")
-_SIGNS = set("$₸€£¥₽+−-=<>~#&—–")
 # число: знак, целая часть (разряды пробелом, апострофом, «,» или «.») и дробная
 _NUMBER_RE = re.compile(
     r"(?P<sign>(?<![\w.,])[-−–](?=[0-9]))?"
@@ -46,42 +43,53 @@ _NUMBER_RE = re.compile(
     r"|[0-9]+)"
     r"(?:(?P<point>[.,])(?P<frac>[0-9]+))?"
 )
-# знак диапазона: тире и второе число сразу за первым («10-15», «10 – 15»)
-_RANGE_RE = re.compile(rf"\s*[-−–—]\s*(?:{_NUMBER_RE.pattern})")
+# диапазон: тире или «…» и второе число сразу за первым («10-15», «10% – 15%», «$5 - $10», «−10…−5»).
+# Между ними может стоять единица первого числа — слово («5 мин», «10k», «10 °C», «5 000 тг»,
+# «5 млн тг») и валюта или процент; то же слово после второго числа входит в диапазон
+_RANGE_RE = re.compile(
+    r"(?:\s*(?P<unit>(?:°\s*)?[^\W\d_]+\.?(?:\s+[^\W\d_]+\.?)?|°))?(?:\s*[$₸€£¥₽%‰])?"
+    r"\s*(?:[-−–—]|…|\.\.\.)\s*(?:[$₸€£¥₽+−-]\s*)?"
+    rf"(?:{_NUMBER_RE.pattern})"
+    r"(?:\s*(?P=unit)(?![^\W\d_]))?"
+)
 
 
 class CardError(ValueError):
     pass
 
 
-def text_width(text: str, size: float) -> float:
-    """Ширина строки, px: как у субтитров, но знаки валют, процента и минуса — по факту шире."""
-    return size * sum(
-        1.0 if c in _WIDE_SIGNS else 0.75 if c in _SIGNS else placement.char_em(c) for c in text
-    )
+def text_width(text: str, size: float, style: Style = CALM) -> float:
+    """Ширина строки, px (`Style.card_em`)."""
+    return size * sum(style.card_em(c) for c in text)
 
 
-def wrap(text: str, size: float, width: float) -> list[str] | None:
+def number_width(text: str, size: float, style: Style = CALM) -> float:
+    """Ширина крупного числа: пробел в нём уже пробела шрифта на `digit_space_cut`."""
+    spaces = sum(c in " \u00a0" for c in text)
+    return text_width(text, size, style) - spaces * style.digit_space_cut * size
+
+
+def wrap(text: str, size: float, width: float, style: Style = CALM) -> list[str] | None:
     """Строки текста при переносе по словам; None — слово шире строки."""
     lines: list[str] = []
     for word in text.split():
-        if text_width(word, size) > width:
+        if text_width(word, size, style) > width:
             return None
-        if lines and text_width(f"{lines[-1]} {word}", size) <= width:
+        if lines and text_width(f"{lines[-1]} {word}", size, style) <= width:
             lines[-1] = f"{lines[-1]} {word}"
         else:
             lines.append(word)
     return lines
 
 
-def _balanced(text: str, size: float, width: float) -> list[str] | None:
+def _balanced(text: str, size: float, width: float, style: Style) -> list[str] | None:
     """Те же строки числом, но ровнее: без одного слова на последней строке."""
-    lines = wrap(text, size, width)
+    lines = wrap(text, size, width, style)
     if not lines:
         return lines
     best = lines
     narrow = width - 20
-    while narrow > 0 and (found := wrap(text, size, narrow)) and len(found) == len(lines):
+    while narrow > 0 and (found := wrap(text, size, narrow, style)) and len(found) == len(lines):
         best, narrow = found, narrow - 20
     return best
 
@@ -90,12 +98,12 @@ def _sizes(base: int, low: int) -> range:
     return range(base, low - 1, -SIZE_STEP)
 
 
-def plate_fits(text: str) -> list[tuple[int, list[str]]]:
+def plate_fits(text: str, style: Style = CALM) -> list[tuple[int, list[str]]]:
     """(кегль, строки) от крупного к мелкому, в которых текст входит в плашку. Пусто не бывает:
     не входит и самым мелким — `CardError`."""
     out = []
-    for size in _sizes(PLATE_SIZE, MIN_SIZE):
-        lines = _balanced(text, size, PLATE_TEXT_W)
+    for size in _sizes(style.plate_size, MIN_SIZE):
+        lines = _balanced(text, size, PLATE_TEXT_W, style)
         if lines and len(lines) <= PLATE_MAX_LINES:
             out.append((size, lines))
     if not out:
@@ -106,8 +114,8 @@ def plate_fits(text: str) -> list[tuple[int, list[str]]]:
     return out
 
 
-def plate_height(lines: int, size: int) -> int:
-    return math.ceil(lines * size * PLATE_LINE) + 2 * PLATE_PAD_Y
+def plate_height(lines: int, size: int, style: Style = CALM) -> int:
+    return math.ceil(lines * size * style.plate_line) + 2 * PLATE_PAD_Y
 
 
 # --- цифра -----------------------------------------------------------------------------------
@@ -165,31 +173,44 @@ def count_steps(v: Value, length: int, fps: int) -> list[str]:
 
 
 def _split_tail(tail: str) -> tuple[str, str]:
-    """(остаётся у числа, уходит строкой вниз). У числа — слитное с ним («10x», «%-ный») и знаки без
-    букв и цифр следом («99,9 %», «5 $»); с первого слова — вниз («трлн $», «людей»)."""
+    """(остаётся у числа, уходит строкой вниз). У числа — слитное с ним («10x», «%-ный») и всё без
+    букв следом («99,9 %», «5 $», «45 67» телефона); с первого слова — вниз («трлн $», «людей»)."""
     end = re.match(r"\S*", tail).end()
-    while (token := re.compile(r"\s+(\S+)").match(tail, end)) and not any(c.isalnum() for c in token[1]):
+    while (token := re.compile(r"\s+(\S+)").match(tail, end)) and not any(c.isalpha() for c in token[1]):
         end = token.end()
     return tail[:end], tail[end:].strip()
 
 
-def digit_fit(value: str, caption: str | None, scale: float = 1.0) -> dict[str, Any]:
+def digit_fit(
+    value: str, caption: str | None, scale: float = 1.0, style: Style = CALM
+) -> dict[str, Any]:
     """Кегли и строки цифры; `scale` уменьшает блок, когда ему мало места по высоте."""
     v = parse_value(value)
     # единица словом («трлн $», «қадам») — строкой под числом: рядом она съела бы его кегль
     suffix, unit = _split_tail(v.suffix)
-    around = text_width(v.prefix + suffix, AFFIX_SHARE) + text_width(v.number, 1.0)
-    size = min(int(NUMBER_SIZE * scale), math.floor(DIGIT_WIDTH / around))
+    number = v.number
+    smallest = NUMBER_MIN if v.counted else RANGE_MIN
+
+    def number_size() -> int:
+        around = text_width(v.prefix + suffix, AFFIX_SHARE, style) + number_width(number, 1.0, style)
+        return min(int(NUMBER_SIZE * scale), math.floor(DIGIT_WIDTH / around))
+
+    size = number_size()
+    # длинный диапазон с единицей у обоих чисел: вторая единица уходит строкой вниз, а не в отказ
+    tail = None if v.counted or unit else re.search(r"\s+([^\W\d_]+\.?)$", number)
+    if tail and size < smallest * scale:
+        number, unit = number[: tail.start()], tail[1]
+        size = number_size()
     unit_size = 0
     if unit:
-        unit_size = min(round(size * AFFIX_SHARE), math.floor(DIGIT_WIDTH / text_width(unit, 1.0)))
-    if size < NUMBER_MIN * scale or (unit and unit_size < MIN_SIZE * scale):
-        raise CardError(f"значение слишком длинное для крупной цифры ({NUMBER_MIN} px): сократите")
+        unit_size = min(round(size * AFFIX_SHARE), math.floor(DIGIT_WIDTH / text_width(unit, 1.0, style)))
+    if size < smallest * scale or (unit and unit_size < MIN_SIZE * scale):
+        raise CardError(f"значение слишком длинное для крупной цифры ({smallest} px): сократите")
     lines: list[str] = []
-    top_size = caption_size = max(MIN_SIZE, round(DIGIT_CAPTION_SIZE * scale))
+    top_size = caption_size = max(MIN_SIZE, round(style.digit_caption_size * scale))
     if caption:
         for caption_size in _sizes(top_size, MIN_SIZE):
-            found = _balanced(caption, caption_size, DIGIT_WIDTH)
+            found = _balanced(caption, caption_size, DIGIT_WIDTH, style)
             if found and len(found) <= DIGIT_CAPTION_LINES:
                 lines = found
                 break
@@ -199,23 +220,24 @@ def digit_fit(value: str, caption: str | None, scale: float = 1.0) -> dict[str, 
                 f"{MIN_SIZE} px): сократите"
             )
     height = math.ceil(size * NUMBER_LINE)
-    block = height + math.ceil(unit_size * DIGIT_LINE)
+    block = height + math.ceil(unit_size * style.digit_line) + style.digit_bar_px
     if lines:
-        block += DIGIT_GAP + math.ceil(len(lines) * caption_size * DIGIT_LINE)
+        block += DIGIT_GAP + math.ceil(len(lines) * caption_size * style.digit_line)
     return {
-        "prefix": v.prefix, "number": v.number, "suffix": suffix, "unit": unit, "unitSize": unit_size,
+        "prefix": v.prefix, "number": number, "suffix": suffix, "unit": unit, "unitSize": unit_size,
         "fontSize": size, "affixSize": round(size * AFFIX_SHARE), "numberHeight": height,
         "gap": DIGIT_GAP if lines else 0, "captionLines": lines, "captionSize": caption_size,
-        "lineHeight": DIGIT_LINE, "height": block,
+        "lineHeight": style.digit_line, "height": block,
     }  # fmt: skip
 
 
 def digit_layout(
-    value: str, caption: str | None, length: int, fps: int, top: float, bottom: float
+    value: str, caption: str | None, length: int, fps: int, top: float, bottom: float,
+    style: Style = CALM,
 ) -> dict[str, Any]:
     """Цифра с подписью по середине полосы [top, bottom] px кадра."""
     for percent in range(100, 40, -5):
-        fit = digit_fit(value, caption, percent / 100)
+        fit = digit_fit(value, caption, percent / 100, style)
         if fit["height"] <= bottom - top:
             break
     height = fit.pop("height")
@@ -239,6 +261,7 @@ def plate_layout(
     zone_bottom: float,
     headroom: float,
     forehead: float,
+    style: Style = CALM,
 ) -> tuple[dict[str, Any], str, bool]:
     """(что рисовать, где стоит, закрывает ли лицо). `faces` — ответ `vision` на кадрах плашки (она
     идёт на общем плане), `title` — рамка титра, если он в это время на экране; зона — px.
@@ -247,17 +270,17 @@ def plate_layout(
     Сперва самым крупным кеглем, обходящим волосы; не выходит — не выше линии лба. Без лица —
     внизу зоны.
     """
-    fits = plate_fits(text)
+    fits = plate_fits(text, style)
     top_edge = zone_top + PLATE_GAP_PX
     if title:
         top_edge = max(top_edge, title[1] + placement.MARGIN_PX + PLATE_GAP_PX)
     taken = [placement.Area(0, title[0], placement.FRAME_W, title[1])] if title else []
 
     def block(size: int, lines: list[str], name: str) -> dict[str, Any]:
-        height = plate_height(len(lines), size)
+        height = plate_height(len(lines), size, style)
         y = top_edge if name == placement.TOP else zone_bottom - PLATE_GAP_PX - height
         return {
-            "lines": lines, "fontSize": size, "lineHeight": PLATE_LINE, "padX": PLATE_PAD_X,
+            "lines": lines, "fontSize": size, "lineHeight": style.plate_line, "padX": PLATE_PAD_X,
             "top": round(y, 1), "height": height, "box": [round(y, 1), round(y + height, 1)],
         }  # fmt: skip
 
@@ -270,3 +293,47 @@ def plate_layout(
                     return found, name, False
     size, lines = fits[0]
     return block(size, lines, placement.BOTTOM), placement.BOTTOM, True
+
+
+# --- шапка (`терминальный`) ------------------------------------------------------------------
+
+HEADER_SIZE = 52
+HEADER_OFFSET_PX = 12  # от верха безопасной зоны: поле рамки OCR вокруг букв
+HEADER_LINE = 1.25
+HEADER_PAD_X = 24
+HEADER_GAP = 10  # между плашкой названия и полосой
+BAR_HEIGHT = 8
+HEADER_TEXT_W = placement.FRAME_W - 2 * placement.SIDE_PX - 2 * HEADER_PAD_X
+
+
+def header_layout(title: str | None, zone_top: float, style: Style) -> tuple[dict[str, Any], str | None]:
+    """Шапка: название одной строкой на плашке и полоса прогресса под ним; без названия — только
+    полоса. `zone_top` — верх безопасной зоны, px. Второе значение — что сделано с длинным
+    названием (ужато, обрезано по слову с «…») или None."""
+    text = " ".join((title or "").split())
+    size, note = HEADER_SIZE, None
+
+    def fits(line: str) -> bool:
+        return text_width(line, size, style) <= HEADER_TEXT_W
+
+    while text and not fits(text) and size - SIZE_STEP >= MIN_SIZE:
+        size -= SIZE_STEP
+    if text and size < HEADER_SIZE:
+        note = f"название ужато до кегля {size} px"
+    if text and not fits(text):
+        words = text.split()
+        while len(words) > 1 and not fits(" ".join(words).rstrip(" ,;:.-—") + "…"):
+            words.pop()
+        cut = " ".join(words).rstrip(" ,;:.-—")
+        while cut and not fits(cut + "…"):  # одно слово шире строки режется по знакам
+            cut = cut[:-1]
+        text = cut + "…"
+        note = f"название обрезано («…»), кегль {size} px"
+    top = zone_top + HEADER_OFFSET_PX
+    height = math.ceil(size * HEADER_LINE) if text else 0
+    bar_top = top + height + (HEADER_GAP if text else 0)
+    return {
+        "text": text, "fontSize": size, "top": round(top, 1), "height": height, "padX": HEADER_PAD_X,
+        "barTop": round(bar_top, 1), "barHeight": BAR_HEIGHT,
+        "box": [round(top, 1), round(bar_top + BAR_HEIGHT, 1)],
+    }, note  # fmt: skip

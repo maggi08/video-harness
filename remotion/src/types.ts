@@ -1,3 +1,5 @@
+import type { ThemeKey } from "./theme";
+
 export const WIDTH = 1080;
 export const HEIGHT = 1920;
 export const FPS = 30;
@@ -115,6 +117,17 @@ export type Sound = {
   gain: number;
 };
 
+/** Шапка весь ролик: название на плашке (пусто — его нет) и полоса прогресса; места — из Python. */
+export type HeaderBar = {
+  text: string;
+  fontSize: number;
+  top: number;
+  height: number;
+  padX: number;
+  barTop: number;
+  barHeight: number;
+};
+
 export type TalkingHeadProps = {
   videoSrc: string;
   durationInFrames: number;
@@ -126,4 +139,7 @@ export type TalkingHeadProps = {
   inserts?: Insert[];
   cards?: Card[];
   sounds?: Sound[];
+  /** Запись в `THEMES`; нет — `спокойный`. */
+  theme?: ThemeKey;
+  header?: HeaderBar;
 };

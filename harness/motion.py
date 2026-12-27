@@ -20,7 +20,7 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
-from harness import audio, cards, placement, timeline, vision, zoom
+from harness import audio, cards, placement, styles, timeline, vision, zoom
 
 GRID = (108, 192)  # сетка сравнения
 BASE_GRID = (270, 480)  # базовая картинка крупнее: из неё берётся увеличенный кадр
@@ -92,20 +92,25 @@ def warp(base: bytes, t: zoom.Transform) -> bytes:
 
 
 def text_rows(doc: dict[str, Any], frames: tuple[int, ...]) -> set[int]:
-    """Строки сетки, где на этих кадрах стоит наш текст (титр и субтитры по таймлайну)."""
+    """Строки сетки, где на этих кадрах стоит наш текст (титр и субтитры по таймлайну) и шапка: её
+    полоса прогресса ползёт весь ролик и сменой картинки не считается."""
+    style = styles.of(doc.get("style"))
     spans: list[tuple[float, float]] = []
+    if header := doc["layers"].get("header"):
+        spans.append(tuple(header["box"]))
     for n in frames:
         for g in doc["layers"]["subtitles"]:
             if g["startFrame"] <= n < g["endFrame"]:
                 size = g["fontSize"]
-                lines = placement.count_lines(" ".join(w["text"] for w in g["words"]), size)
-                top = placement.block_top(g["bottomPx"], size, lines)
-                spans.append(placement.text_box(top, size, lines))
+                text = " ".join(w["text"] for w in g["words"])
+                lines = placement.count_lines(text, size, style=style)
+                top = placement.block_top(g["bottomPx"], size, lines, style)
+                spans.append(placement.text_box(top, size, lines, style))
         title = doc["layers"]["title"]
         if title and n < title["endFrame"]:
             size = title["fontSize"]
-            lines = placement.count_lines(title["text"], size)
-            spans.append(placement.text_box(title["topPx"], size, lines))
+            lines = placement.count_lines(title["text"], size, style=style)
+            spans.append(placement.text_box(title["topPx"], size, lines, style))
         spans += [tuple(c["box"]) for c in timeline.plates(doc) if c["startFrame"] <= n < c["endFrame"]]
     scale = GRID[1] / placement.FRAME_H
     return {row for a, b in spans for row in _rows(a * scale, b * scale)}
@@ -174,18 +179,38 @@ def confirm(
         pair = closing + opening
         if any(c["kind"] != timeline.DIGIT for c in pair):
             return _box_rows(c["box"] for c in pair), range(GRID[0])
+        style = styles.of(doc.get("style"))
+
+        def columns(width: float) -> range:
+            half = min(width, placement.FRAME_W) / 2 * GRID[0] / placement.FRAME_W
+            return range(int(GRID[0] / 2 - half), math.ceil(GRID[0] / 2 + half))
+
+        same = len({c["prefix"] + c["number"] + c["suffix"] for c in pair}) == 1
+        if same and not any(c["steps"] for c in pair):
+            # число то же (у диапазона и «0» счёта нет): меняться могут только единица и подпись
+            width = max(
+                (
+                    cards.text_width(text, size, style)
+                    for c in pair
+                    for text, size in ((c["unit"], c["unitSize"]),
+                                       *((line, c["captionSize"]) for line in c["captionLines"]))
+                    if text
+                ),
+                default=0.0,
+            )  # fmt: skip
+            rows = _box_rows((c["top"] + c["numberHeight"], c["box"][1]) for c in pair)
+            return rows, columns(width)
         # фон у двух цифр один и тот же, а крупный знак — малая доля ширины кадра: по всей рамке
         # смена числа тонет в неизменном фоне
         width = max(
-            cards.text_width(c["number"], c["fontSize"])
-            + cards.text_width(c["prefix"] + c["suffix"], c["affixSize"])
+            cards.number_width(c["number"], c["fontSize"], style)
+            + cards.text_width(c["prefix"] + c["suffix"], c["affixSize"], style)
             for c in pair
         )
-        half = min(width, placement.FRAME_W) / 2 * GRID[0] / placement.FRAME_W
         rows = _box_rows((c["top"], c["top"] + c["numberHeight"]) for c in pair)
-        return rows, range(int(GRID[0] / 2 - half), math.ceil(GRID[0] / 2 + half))
+        return rows, columns(width)
 
-    def plate_pair(frame: int) -> tuple[dict[str, Any], int, int] | None:
+    def plate_pair(frame: int) -> tuple[dict[str, Any], int, int]:
         """(плашка, кадр с ней, кадр без неё) у одиночного появления или ухода плашки."""
         opening = [c for c in plates if c["startFrame"] == frame]
         closing = [c for c in plates if c["endFrame"] == frame]
@@ -205,8 +230,8 @@ def confirm(
             checked += (f - 1, f)
         elif swap_window(f):
             wanted += range(max(0, f - NEIGHBOURS - 1), f + 1)
-        elif e["kind"] == timeline.CARD and (pair := plate_pair(f)):
-            checked += pair[1:]
+        elif e["kind"] == timeline.CARD:
+            checked += plate_pair(f)[1:]
         else:
             wanted += range(max(0, f - NEIGHBOURS - 1), min(total, f + NEIGHBOURS + 1))
     work.mkdir(parents=True, exist_ok=True)
@@ -240,8 +265,8 @@ def confirm(
             # только то, что было до него
             before = [jump(n, window) for n in range(max(1, f - NEIGHBOURS), f)]
             e["seen"] = stands_out(jump(f, window), before)
-        elif e["kind"] == timeline.CARD and (pair := plate_pair(f)):
-            card, on, off = pair
+        elif e["kind"] == timeline.CARD:
+            card, on, off = plate_pair(f)
             scale = GRID[1] / placement.FRAME_H
             outside = set(range(GRID[1])) - set(_rows(card["box"][0] * scale, card["box"][1] * scale))
             near, far = (
