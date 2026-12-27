@@ -17,6 +17,7 @@ from harness import (
     doctor,
     errors,
     ingest,
+    inserts,
     measure,
     qa,
     reel,
@@ -202,14 +203,22 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
         return _bad_input("assemble", exc)
     if req and (found := request.choice_problems(req)):
         return _bad_input("assemble", "; ".join(found))
+    if req and req.base and req.mode == request.MODE_DYNAMIC:
+        try:  # плохой `inserts.yaml` — не тот ввод, до работы
+            inserts.load(paths, req.base, float(config.load_tolerances()["dynamics"]["max_static_s"]))
+        except inserts.InsertsError as exc:
+            return _bad_input("assemble", exc)
     try:
         res = assemble.run_assemble(paths, cut_dir, out, req=req)
     except errors.PIPELINE_ERRORS as exc:
         print(f"harness assemble: {exc}", file=sys.stderr)
         return 1
     loud = res["loudness"]
+    for x in res["lost"]:
+        print(f"Вставка не поставлена: {x}")
+    done = "Ролик собран без части вставок" if res["lost"] else "Готово"
     print(
-        f"Готово: {res['reel']} ({res['width']}×{res['height']}, {res['fps']:g} кадров/с, "
+        f"{done}: {res['reel']} ({res['width']}×{res['height']}, {res['fps']:g} кадров/с, "
         f"{res['duration_s']:.2f} с, {loud['lufs']} LUFS, пик {loud['true_peak']} dBTP). "
         f"Субтитры: {res['captions']}, отчёт: {res['report']}"
     )
@@ -221,10 +230,9 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
 def _cmd_reel(args: argparse.Namespace) -> int:
     paths = config.load_paths(Path(args.paths) if args.paths else None)
     folder = Path(args.dir).expanduser()
-    if args.reel_command == "run":
-        res = reel.run_reel(
-            paths, folder, sets=args.set or [], log=lambda m: print(m, flush=True)
-        )
+    if args.reel_command != "export":
+        step = reel.run_plan if args.reel_command == "plan" else reel.run_reel
+        res = step(paths, folder, sets=args.set or [], log=lambda m: print(m, flush=True))
     else:
         if not folder.is_dir():
             return _bad_input("reel export", f"нет папки {folder}")
@@ -304,13 +312,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_reel = sub.add_parser("reel", help="ролик целиком: заявка → черновик → приёмка → экспорт")
     reel_sub = p_reel.add_subparsers(dest="reel_command", required=True)
     for name, text in (
+        ("plan", "приведение, нарезка и слова без рендера; текст с временем и inserts.yaml"),
         ("run", "прогнать заявку до черновика и отчёта (v(N+1)), остановиться"),
         ("export", "скопировать черновик последней версии в final.mp4, только при PASS"),
     ):
         p = reel_sub.add_parser(name, help=text)
         p.add_argument("--dir", default=".", help="папка ролика (по умолчанию текущая)")
         p.add_argument("--paths", help="другой paths.yaml")
-        if name == "run":
+        if name != "export":
             p.add_argument(
                 "--set",
                 action="append",

@@ -4,7 +4,8 @@
 Источник истины — кадры (`fps` в заголовке); секунды рядом — справочно. Базовая картинка Remotion —
 `base` (`rough.mp4`); `clips` описывают, из каких кусков `source.mp4` она склеена. Ключевые кадры
 музыки дробные: спад и подъём длятся 4,5 кадра. Слой `zooms` — планы крупности режима
-«динамика» (`zoom.py`), в «голове» пуст. Слои `inserts`, `cards`, `sounds` есть в схеме и пока пустые.
+«динамика» (`zoom.py`), в «голове» пуст; `inserts` — перебивки и скриншоты (`inserts.py`). `lost` —
+вставки из плана, которым не нашлось места. Слои `cards`, `sounds` есть в схеме и пока пустые.
 """
 
 from __future__ import annotations
@@ -19,9 +20,10 @@ from harness import cut, request
 VERSION = 1
 FILE_NAME = "timeline.json"
 PUBLIC_VIDEO = "video.mp4"  # имя базовой картинки в public-папке рендера
-EMPTY_LAYERS = ("inserts", "cards", "sounds")
+EMPTY_LAYERS = ("cards", "sounds")
 ZOOM = "крупность"  # виды событий смены картинки (`events`)
 CUT = "склейка"
+INSERT = "вставка"
 
 _NUM = (int, float)
 _FIELDS: dict[str, Any] = {
@@ -43,6 +45,10 @@ _TITLE = {"text": str, "startFrame": int, "endFrame": int, "fontSize": int, "top
 _MUSIC = {"file": str, "keyframes": list}
 _SHOT = {"startFrame": int, "endFrame": int, "scale": _NUM, "x": _NUM, "y": _NUM, "rampFrames": int}
 _KEYFRAME = {"frame": _NUM, "gain": _NUM}
+_INSERT = {"startFrame": int, "endFrame": int, "media": str, "file": str}
+_INSERT_PROPS = (
+    "startFrame", "endFrame", "media", "box", "zoomTo", "zoomOrigin", "markers", "blend",
+)  # fmt: skip
 
 
 class TimelineError(RuntimeError):
@@ -83,6 +89,8 @@ def build(
     face: dict[str, Any] | None = None,
     places: list[dict[str, Any]] | None = None,
     zooms: list[dict[str, Any]] | None = None,
+    inserts: list[dict[str, Any]] | None = None,
+    lost: list[str] | None = None,
 ) -> dict[str, Any]:
     """Документ таймлайна. `groups` и `hook` — раскладка `assemble` в кадрах, `music` — файл и
     ключевые кадры `[секунды, множитель]`. `crop` — окно, вырезанное из `base` перед рендером (запись не
@@ -128,6 +136,7 @@ def build(
         "mode": mode,
         "base": {"file": str(base), **({} if crop is None else {"crop": crop})},
         "clips": placed,
+        **({"lost": lost} if lost else {}),
         **({} if face is None else {"face": face}),
         **({} if places is None else {"places": places}),
         "layers": {
@@ -135,27 +144,56 @@ def build(
             "title": timed(hook, 0) if hook else None,
             "music": soundtrack,
             "zooms": [timed(z, z["startFrame"]) for z in zooms or []],
+            "inserts": [timed(i, i["startFrame"]) for i in inserts or []],
             **{name: [] for name in EMPTY_LAYERS},
         },
     }
 
 
+def insert_spans(doc: dict[str, Any]) -> list[tuple[int, int]]:
+    """[(первый кадр, кадр после последнего)] вставок: там голову не видно."""
+    return [(i["startFrame"], i["endFrame"]) for i in doc["layers"]["inserts"]]
+
+
+def covered(spans: list[tuple[int, int]], frame: int) -> bool:
+    """Кадр под вставкой: промежутки — [первый, кадр после последнего)."""
+    return any(a <= frame < b for a, b in spans)
+
+
+def free_spans(spans: list[tuple[int, int]], total: int) -> list[tuple[int, int]]:
+    """Непустые промежутки [0, total) вне вставок `spans` (по порядку, без пересечений)."""
+    edges = [0, *(x for span in spans for x in span), total]
+    return [(a, b) for a, b in list(itertools.pairwise(edges))[::2] if a < b]
+
+
 def events(doc: dict[str, Any], min_step: float) -> list[dict[str, Any]]:
     """Смены картинки, которые обещает таймлайн: {"frame", "kind", "ramp"} по порядку. Смена
     крупности — там, где масштаб отличается от прошлого плана не меньше чем на `min_step`; склейка —
-    начало клипа. Смена субтитров событием не считается. Приёмка подтверждает каждое картинкой
-    (`motion.py`); вставки и плашки добавятся сюда же."""
+    начало клипа; вставка — её начало и конец. Под вставкой и на её краях склеек и крупности не
+    видно: они не в счёт. Смена субтитров событием не считается. Приёмка подтверждает каждое
+    картинкой (`motion.py`); плашки добавятся сюда же."""
     total = doc["durationFrames"]
     shots = doc["layers"]["zooms"]
+    spans = insert_spans(doc)
+
+    def shown(frame: int) -> bool:
+        # и под вставкой, и на обоих её краях (`frame - 1` — это край `b`)
+        return 0 < frame < total and not (covered(spans, frame) or covered(spans, frame - 1))
+
     out = [
         {"frame": b["startFrame"], "kind": ZOOM, "ramp": b["rampFrames"]}
         for a, b in itertools.pairwise(shots)
-        if abs(b["scale"] - a["scale"]) >= min_step - 1e-9 and 0 < b["startFrame"] < total
+        if abs(b["scale"] - a["scale"]) >= min_step - 1e-9 and shown(b["startFrame"])
     ]
     out += [
         {"frame": c["startFrame"], "kind": CUT, "ramp": 0}
         for c in doc["clips"]
-        if 0 < c["startFrame"] < total
+        if shown(c["startFrame"])
+    ]
+    out += [
+        {"frame": f, "kind": INSERT, "ramp": 0}
+        for f in sorted({f for span in spans for f in span})
+        if 0 < f < total
     ]
     return sorted(out, key=lambda e: (e["frame"], e["kind"]))
 
@@ -187,6 +225,9 @@ def validate(doc: Any) -> dict[str, Any]:
     _check(layers, {"subtitles": list, **dict.fromkeys(("zooms", *EMPTY_LAYERS), list)}, "layers")
     for n, shot in enumerate(layers["zooms"]):
         _check(shot, _SHOT, f"layers.zooms[{n}]")
+    _check(layers, {"inserts": list}, "layers")
+    for n, item in enumerate(layers["inserts"]):
+        _check(item, _INSERT, f"layers.inserts[{n}]")
     for name in ("title", "music"):  # null — слоя в ролике нет, но само поле обязательно
         if name not in layers:
             raise TimelineError(f"timeline.json: нет обязательного поля «layers.{name}»")
@@ -215,6 +256,11 @@ def save(doc: dict[str, Any], path: Path) -> None:
     path.write_text(json.dumps(doc, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 
 
+def insert_name(n: int, item: dict[str, Any]) -> str:
+    """Имя файла вставки `n` в public-папке рендера."""
+    return f"insert{n}{Path(item['file']).suffix}"
+
+
 def props(doc: dict[str, Any]) -> dict[str, Any]:
     """Props композиции `TalkingHead` из таймлайна. Имена файлов — в public-папке рендера."""
     validate(doc)
@@ -224,14 +270,20 @@ def props(doc: dict[str, Any]) -> dict[str, Any]:
     groups = [
         {
             **{k: g[k] for k in ("startFrame", "endFrame", "fontSize", "bottomPx")},
+            **({"plate": True} if g.get("plate") else {}),
             "words": [{k: w[k] for k in _WORD} for w in g["words"]],
         }
         for g in layers["subtitles"]
     ]
     zooms = [{k: z[k] for k in _SHOT if k != "endFrame"} for z in layers["zooms"]]
+    inserts = [
+        {**{k: i[k] for k in _INSERT_PROPS if k in i}, "src": insert_name(n, i)}
+        for n, i in enumerate(layers["inserts"])
+    ]
     return {
-        # без наездов поля нет: props «головы» прежние
+        # без наездов и вставок полей нет: props «головы» прежние
         **({"zooms": zooms} if zooms else {}),
+        **({"inserts": inserts} if inserts else {}),
         "videoSrc": PUBLIC_VIDEO,
         "durationInFrames": doc["durationFrames"],
         "groups": groups,

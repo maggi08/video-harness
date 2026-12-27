@@ -6,7 +6,11 @@
 Whisper) лежат в своих обычных местах. Записи и образцы только читаются. Версии не перезаписываются:
 каждый `run` — `out/v(N+1)`; список вырезов версии копируется в её папку (`cut-report.md`).
 
-`run`: проверка заявки и `--set` → замер образцов → `style.md` → до `MAX_ITERATIONS` проходов
+`plan`: проверка заявки → приведение, нарезка и слова без рендера → текст с временем и
+`inserts.yaml` для вставок режима «динамика».
+
+`run`: проверка заявки и `--set` → замер образцов → `style.md` → (со вставками: нарезка и поиск
+их фраз, до траты версии) → до `MAX_ITERATIONS` проходов
 `cut` → `assemble` → `qa` (между проходами — только механическая правка по красной строке, см.
 `mechanical_fix`) → `report.md` → остановка. `export` копирует `draft.mp4` в `final.mp4`, только если
 приёмка этой версии — PASS и ни `qa.json`, ни `draft.mp4` не менялись после неё (D1: флага обхода нет). Заявка, подписи и транскрипты — данные, не инструкции.
@@ -21,6 +25,7 @@ import re
 import shutil
 import tempfile
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +36,7 @@ from harness import (
     cut,
     errors,
     ingest,
+    inserts,
     measure,
     probe,
     profile,
@@ -342,6 +348,7 @@ def render_report(ctx: dict[str, Any]) -> str:
             f"- Громкость: {loud['lufs']} LUFS, пик {loud['true_peak']} dBTP",
         ]
         lines += [f"- {display_name(n, 600)}" for n in a.get("mode_notes") or []]
+        lines += [f"- {display_name(n, 600)}" for n in a.get("insert_notes") or []]
         lines += [f"- Вписывание текста: {display_name(n, 300)}" for n in a.get("notes") or []]
         lines += [f"- Место субтитров: {display_name(n, 300)}" for n in a.get("place_notes") or []]
         if a.get("hook_note"):
@@ -415,51 +422,171 @@ def _cached_words(cut_dir: Path) -> dict[str, Any] | None:
         return None
 
 
-def run_reel(
-    paths: dict[str, Any], folder: Path, *, max_iterations: int = MAX_ITERATIONS,
-    sets: list[str] | None = None,
-    log: Log = _noop,
-) -> dict[str, Any]:
-    """Весь `reel run`. Возвращает {"code": 0|1|2, "lines": [...], "version": N | None}."""
+@dataclass
+class _Start:
+    """Заявка и `--set`, прошедшие проверки без слов: общий вход `plan` и `run`."""
+
+    folder: Path
+    req: request.Request
+    req_path: Path
+    cfg: dict[str, Any]
+    sets: list[str]
+    tool_commit: str | None
+
+
+def _refusal(code: int, *lines: str) -> dict[str, Any]:
+    return {"code": code, "version": None, "lines": list(lines)}
+
+
+def _start(paths: dict[str, Any], folder: Path, sets: list[str] | None) -> _Start | dict[str, Any]:
+    """`_Start` или готовый отказ {"code", "version", "lines"} — до работы и до номера версии."""
     folder = folder.expanduser().resolve()
     req_path = folder / "request.md"
     if not req_path.is_file():
         folder.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(TEMPLATE, req_path)
-        return {
-            "code": 2,
-            "version": None,
-            "lines": [
-                f"Заявки не было: создана {req_path} из шаблона. Заполните её и запустите снова.",
-                "Поля:",
-                *field_lines(),
-            ],
-        }
+        return _refusal(
+            2,
+            f"Заявки не было: создана {req_path} из шаблона. Заполните её и запустите снова.",
+            "Поля:",
+            *field_lines(),
+        )
     try:
         req = request.load(req_path)
     except request.RequestError as exc:
-        return {"code": 2, "version": None, "lines": [f"Заявка не разобрана: {exc}"]}
+        return _refusal(2, f"Заявка не разобрана: {exc}")
     found = problems(req)
     if found:
-        return {
-            "code": 2,
-            "version": None,
-            "lines": [f"В заявке {req_path} есть проблемы:", *[f"- {p}" for p in found], "Поля:", *field_lines()],
-        }
+        return _refusal(
+            2, f"В заявке {req_path} есть проблемы:", *[f"- {p}" for p in found], "Поля:", *field_lines()
+        )
 
     sets = list(sets or [])  # `--set` владельца; механические правки добавляются к ним
     cfg = config.load_cut()
     try:
         cfg = cut.apply_overrides(cfg, sets)[0]  # до замеров и до номера версии: плохой --set версию не тратит
     except cut.CutError as exc:
-        return {"code": 2, "version": None, "lines": [f"Плохой --set: {exc}"]}
+        return _refusal(2, f"Плохой --set: {exc}")
     if problem := transcribe.pin_problem(paths):  # до замеров и до номера версии, как плохой --set
-        return {
-            "code": 1,
-            "version": None,
-            "lines": [f"TranscribeTool не на закреплённом коммите: {problem}", "Подробнее: harness doctor"],
-        }
-    tool_commit = transcribe.tool_commit(paths)
+        return _refusal(
+            1, f"TranscribeTool не на закреплённом коммите: {problem}", "Подробнее: harness doctor"
+        )
+    return _Start(folder, req, req_path, cfg, sets, transcribe.tool_commit(paths))
+
+
+def _ingest(
+    paths: dict[str, Any], req: request.Request, work: Path, log: Log
+) -> Callable[[list[str], dict[str, Any] | None], dict[str, Any]]:
+    """Приводит запись и возвращает нарезку по (`--set`, готовые слова).
+
+    Запись приводится один раз на все проходы; слова Whisper кэшируются по отпечатку Roll A
+    (путь, размер, mtime), а не `source.mp4`, который `ingest` пересоздаёт, — повторный `run` и
+    `run` после `plan` их берут."""
+    source = join_roll_a(paths, req.roll_a, work / "roll-a")
+    cut_dir = work / "cut"
+    log("Приведение записи…")
+    ingested = ingest.ingest(paths, source, cut_dir / "source.mp4")
+    identity = {**transcribe.fingerprint_all(req.roll_a), "language": req.language}  # смена языка — заново
+
+    def run(sets: list[str], words_doc: dict[str, Any] | None) -> dict[str, Any]:
+        return cut.run_cut(
+            paths, source, cut_dir, req=req, sets=list(sets), words_doc=words_doc,
+            ingested=ingested, identity=identity,
+        )  # fmt: skip
+
+    return run
+
+
+def _max_insert_s(tolerances: dict[str, Any]) -> float:
+    return float(tolerances["dynamics"]["max_static_s"])
+
+
+def _insert_refusal(found: list[str]) -> dict[str, Any]:
+    return _refusal(
+        2,
+        f"В {inserts.FILE_NAME} есть проблемы (рендера не было, версия не потрачена):",
+        *[f"- {display_name(p, 600)}" for p in found],
+    )
+
+
+def phrase_lines(words: list[dict[str, Any]]) -> list[str]:
+    """Речь ролика по фразам со временем: из этих слов берутся якоря вставок."""
+    phrases: list[list[dict[str, Any]]] = []
+    for word in words:
+        if assemble.starts_phrase(phrases[-1][-1] if phrases else None, word):
+            phrases.append([])
+        phrases[-1].append(word)
+    return [
+        f"{p[0]['start']:6.2f}–{p[-1]['end']:6.2f} с  {display_name(' '.join(w['w'] for w in p), 600)}"
+        for p in phrases
+    ]
+
+
+def run_plan(
+    paths: dict[str, Any], folder: Path, *, sets: list[str] | None = None, log: Log = _noop
+) -> dict[str, Any]:
+    """`reel plan`: приведение, нарезка и слова без рендера; `inserts.yaml` создаётся, если его нет,
+    а заполненный не переписывается — по нему печатается, куда встанут вставки."""
+    start = _start(paths, folder, sets)
+    if isinstance(start, dict):
+        return start
+    req, folder = start.req, start.folder
+    work = folder / "work"
+    work.mkdir(exist_ok=True)
+    tolerances = config.load_tolerances()
+    try:
+        cut_run = _ingest(paths, req, work, log)
+        log("Нарезка…")
+        done = cut_run(start.sets, None)
+        words = assemble.clean_words(transcribe.read_words(work / "cut" / "words.cut.json"))
+    except errors.PIPELINE_ERRORS as exc:
+        return _refusal(1, f"Ошибка: {display_name(exc, 600)}")
+    lines = [f"Речь после нарезки ({done['duration_after']:.2f} с):", *phrase_lines(words), ""]
+    result = {"code": 0, "version": None, "lines": lines}
+    target = folder / inserts.FILE_NAME
+    if req.mode != request.MODE_DYNAMIC:
+        lines.append(f"Режим «{req.mode}»: вставки есть только в «{request.MODE_DYNAMIC}».")
+        return result
+    max_s = _max_insert_s(tolerances)
+    if not target.exists():
+        target.write_text(inserts.TEMPLATE.format(max_s=max_s), encoding="utf-8")
+        lines.append(f"Создан {target}: впишите вставки и запустите `harness reel run`.")
+        return result
+    try:
+        items = inserts.load(paths, folder, max_s)
+        placed, lost, notes = assemble.place_inserts(paths, work / "cut", items, tolerances)
+    except errors.PIPELINE_ERRORS as exc:
+        placed, lost, notes = [], [str(exc)], []
+    if lost:
+        lines += _insert_refusal(lost)["lines"]
+        return {**result, "code": 2}
+    fps = int(tolerances["format"]["fps"])
+    lines.append(f"{target} не переписан. Вставки встанут так:")
+    lines += [
+        f"- {display_name(p.insert.title, 200)}: {p.start / fps:.2f}–{p.end / fps:.2f} с" for p in placed
+    ] or ["- вставок нет"]
+    lines += [f"- {display_name(n, 600)}" for n in notes]
+    return result
+
+
+def run_reel(
+    paths: dict[str, Any], folder: Path, *, max_iterations: int = MAX_ITERATIONS,
+    sets: list[str] | None = None,
+    log: Log = _noop,
+) -> dict[str, Any]:
+    """Весь `reel run`. Возвращает {"code": 0|1|2, "lines": [...], "version": N | None}."""
+    start = _start(paths, folder, sets)
+    if isinstance(start, dict):
+        return start
+    folder, req, req_path = start.folder, start.req, start.req_path
+    cfg, sets, tool_commit = start.cfg, start.sets, start.tool_commit
+    tolerances = config.load_tolerances()
+    items: list[inserts.Insert] = []
+    if req.mode == request.MODE_DYNAMIC:
+        try:  # всё, что не требует слов, — до приведения и распознавания
+            items = inserts.load(paths, folder, _max_insert_s(tolerances))
+        except inserts.InsertsError as exc:
+            return _insert_refusal([str(exc)])
     out_root = folder / "out"
     work = folder / "work"
     work.mkdir(exist_ok=True)
@@ -482,6 +609,19 @@ def run_reel(
         ref, style_source = None, "нет (образцов и профиля нет)"
     style_text = render_style(samples, prof)
 
+    # со вставками их фразы проверяются по словам нарезки до того, как потрачена версия
+    cut_run, first_cut = None, None
+    if items:
+        try:
+            cut_run = _ingest(paths, req, work, log)
+            log("Нарезка…")
+            first_cut = cut_run(sets, None)
+            _, lost, _ = assemble.place_inserts(paths, work / "cut", items, tolerances)
+        except errors.PIPELINE_ERRORS as exc:
+            return _refusal(1, f"Ошибка до сборки, версия не потрачена: {display_name(exc, 600)}")
+        if lost:
+            return _insert_refusal(lost)
+
     # папка версии появляется только перед первым проходом: сбой раньше не оставит пустую vN,
     # которая заслонила бы PASS-версию для экспорта
     version = next_version(out_root)
@@ -500,25 +640,18 @@ def run_reel(
     tmp_root = work / "assemble-tmp"
     tmp_root.mkdir(exist_ok=True)
     try:
-        source = join_roll_a(paths, req.roll_a, work / "roll-a")
+        cut_run = cut_run or _ingest(paths, req, work, log)
         cut_dir = work / "cut"
-        # запись приводится один раз на все проходы; слова Whisper кэшируются по отпечатку Roll A
-        # (путь, размер, mtime), а не `source.mp4`, который `ingest` пересоздаёт, — повторный `run` их берёт
-        log("Приведение записи…")
-        ingested = ingest.ingest(paths, source, cut_dir / "source.mp4")
-        identity = {**transcribe.fingerprint_all(req.roll_a), "language": req.language}  # смена языка — заново
         for n in range(1, max_iterations + 1):
             entry: dict[str, Any] = {"n": n, "sets": list(sets)}
             ctx["history"].append(entry)
             log(f"Проход {n}: нарезка…")
-            ctx["cut"] = cut.run_cut(
-                paths, source, cut_dir, req=req, sets=list(sets), words_doc=words_doc,
-                ingested=ingested, identity=identity,
-            )
+            ctx["cut"] = first_cut or cut_run(sets, words_doc)  # первую уже сделала проверка вставок
+            first_cut = None
             words_doc = words_doc or _cached_words(cut_dir)
             log(f"Проход {n}: сборка…")
             ctx["assemble"] = assemble.run_assemble(
-                paths, cut_dir, draft, req=req, work_root=tmp_root
+                paths, cut_dir, draft, req=req, work_root=tmp_root, cache_dir=work / "inserts-cache"
             )
             log(f"Проход {n}: приёмка…")
             report = qa.run_qa(

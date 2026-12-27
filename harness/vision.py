@@ -29,8 +29,11 @@ class VisionError(RuntimeError):
     """Vision не ответил или кадры не достались: проверить лицо нечем."""
 
 
-def _attempt(paths: dict[str, Any], images: list[str], text: bool) -> list[dict[str, Any]]:
-    cmd = [paths["transcribe_python"], "-I", str(WORKER), *(["--text"] if text else [])]
+def _attempt(
+    paths: dict[str, Any], images: list[str], text: bool, words: bool
+) -> list[dict[str, Any]]:
+    flags = [*(["--text"] if text else []), *(["--words"] if words else [])]
+    cmd = [paths["transcribe_python"], "-I", str(WORKER), *flags]
     try:
         proc = subprocess.run(
             cmd,
@@ -56,15 +59,18 @@ def _attempt(paths: dict[str, Any], images: list[str], text: bool) -> list[dict[
     return found
 
 
-def analyze(paths: dict[str, Any], images: list[Path], *, text: bool = False) -> list[dict[str, Any]]:
+def analyze(
+    paths: dict[str, Any], images: list[Path], *, text: bool = False, words: bool = False
+) -> list[dict[str, Any]]:
     """[{"face": {"box", "chin", "lips"} | None, "others": [такие же], "lines": [{"text", "box"}]}]
-    по картинкам, по порядку. `face` — главное (самое крупное) лицо."""
+    по картинкам, по порядку. `face` — главное (самое крупное) лицо. С `words` у строк есть ещё
+    `words`: [{"text", "box"}] по словам."""
     out: list[dict[str, Any]] = []
     names = [str(p) for p in images]
     for at in range(0, len(names), BATCH):
         for attempt in range(1, ATTEMPTS + 1):
             try:
-                out += _attempt(paths, names[at : at + BATCH], text)
+                out += _attempt(paths, names[at : at + BATCH], text, words)
                 break
             except VisionError as exc:
                 if attempt == ATTEMPTS:

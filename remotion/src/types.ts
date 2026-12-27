@@ -16,6 +16,8 @@ export type CaptionGroup = {
   /** Отступ нижнего края блока от низа кадра, px: Python считает от кегля (хвосты букв, поле OCR). */
   bottomPx: number;
   words: CaptionWord[];
+  /** Тёмная плашка под текстом: подпись лежит на скриншоте. */
+  plate?: boolean;
 };
 
 export type Hook = {
@@ -44,6 +46,24 @@ export type Shot = {
   rampFrames: number;
 };
 
+/** Перебивка или скриншот на кадрах [startFrame, endFrame). */
+export type Insert = {
+  startFrame: number;
+  endFrame: number;
+  media: "video" | "photo" | "screenshot";
+  /** Имя файла в public-папке рендера. */
+  src: string;
+  /** Скриншот: место картинки в начале вставки, px кадра. */
+  box?: { left: number; top: number; width: number; height: number };
+  /** Скриншот: во сколько раз наезд увеличит картинку к концу. */
+  zoomTo?: number;
+  /** Скриншот: доля высоты картинки, вокруг которой идёт наезд; нет — середина. */
+  zoomOrigin?: number;
+  /** Полосы маркера в долях картинки. */
+  markers?: { left: number; top: number; width: number; height: number }[];
+  blend?: "multiply" | "screen";
+};
+
 export type TalkingHeadProps = {
   videoSrc: string;
   durationInFrames: number;
@@ -52,4 +72,5 @@ export type TalkingHeadProps = {
   music: Music | null;
   /** Только в режиме «динамика». */
   zooms?: Shot[];
+  inserts?: Insert[];
 };

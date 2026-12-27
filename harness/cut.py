@@ -498,10 +498,16 @@ def compare_words(kept: list[str], heard: list[str]) -> dict[str, Any]:
 
 
 def verify_rough(
-    paths: dict[str, Any], rough: Path, kept: list[str], language: str | None, work_dir: Path
+    paths: dict[str, Any],
+    rough: Path,
+    kept: list[str],
+    language: str | None,
+    work_dir: Path,
+    identity: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     sc = transcribe.prepare(
-        paths, rough, work_dir, language=language, want_frames=False, use_beside=False
+        paths, rough, work_dir, language=language, want_frames=False, use_beside=False,
+        identity=identity,
     )
     if sc.words is None:
         return {"ran": False, "note": "; ".join(sc.notes) or "слов нет"}
@@ -708,7 +714,12 @@ def run_cut(
     kept_texts = [w.text for w in plan.kept_words]
     verification: dict[str, Any] = {"ran": False, "note": "отключена"}
     if verify:
-        verification = verify_rough(paths, rough, kept_texts, effective, out_dir / "work-rough")
+        # `reel plan` и `reel run` режут одну запись: та же нарезка — те же слова без нового
+        # распознавания (на «только паузы» они и есть субтитры и фразы вставок)
+        same_cut = identity and {**identity, "keep_frames": [list(k) for k in frames], "fade_s": cfg["fade_s"]}
+        verification = verify_rough(
+            paths, rough, kept_texts, effective, out_dir / "work-rough", same_cut
+        )
     rough_doc = verification.pop("doc", None)
     if not full and rough_doc is not None:
         # «только паузы»: слова исходника на таких языках ненадёжны (Whisper может зациклиться),

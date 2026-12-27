@@ -181,10 +181,12 @@ def plan(
     headroom: float,
     max_scale: float,
     min_step: float,
+    crowded: list[int] | None = None,
 ) -> tuple[list[dict[str, Any]], list[int]]:
     """Планы крупности по кадрам смены `points`: ([{"startFrame", "endFrame", "scale", "x", "y",
     "rampFrames"}], кадры смен, где сменить крупность не вышло). `places` — где стояли бы субтитры
-    без наездов."""
+    без наездов. В `crowded` попадают те из них, где одно главное лицо наезд бы позволило: мешает
+    второе."""
     shots: list[dict[str, Any]] = []
     stuck: list[int] = []
     bounds = [0, *points, total]
@@ -209,6 +211,9 @@ def plan(
             scale = max((min(r, cap) for r in RUNGS), key=lambda r: abs(r - previous))
             if abs(scale - previous) < min_step - 1e-9:
                 stuck.append(start)
+                alone = min(max_scale, _face_cap(_face_union(seen), y))
+                if crowded is not None and others and alone >= 1 + min_step:
+                    crowded.append(start)
         previous = scale
         x = _anchor_x(seen, union, scale)
         shots.append(

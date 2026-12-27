@@ -9,6 +9,7 @@ import {
   useVideoConfig,
 } from "remotion";
 import { BaseVideo } from "./BaseVideo";
+import { Inserts } from "./Inserts";
 import type {
   CaptionGroup,
   Hook,
@@ -28,6 +29,16 @@ const HOOK_FADE_FRAMES = 6;
 const HIGHLIGHT = "#FFD600";
 const OUTLINE =
   "0 0 8px rgba(0,0,0,0.9), 0 3px 6px rgba(0,0,0,0.8), 3px 3px 0 #000, -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000";
+
+// Плашка под подписью на скриншоте: по строкам текста, поля — тенью, чтобы перенос не менялся.
+const PLATE_COLOR = "rgba(0,0,0,0.65)";
+const PLATE: React.CSSProperties = {
+  backgroundColor: PLATE_COLOR,
+  borderRadius: 8,
+  boxShadow: `0 0 0 14px ${PLATE_COLOR}`,
+  boxDecorationBreak: "clone",
+  WebkitBoxDecorationBreak: "clone",
+};
 
 const textBase: React.CSSProperties = {
   position: "absolute",
@@ -58,20 +69,22 @@ const Captions: React.FC<{ groups: CaptionGroup[] }> = ({ groups }) => {
         lineHeight: CAPTION_LINE,
       }}
     >
-      {group.words.map((word, i) => {
-        const next = group.words[i + 1];
-        const active =
-          frame >= word.startFrame && (!next || frame < next.startFrame);
-        return (
-          <span
-            key={`${group.startFrame}-${word.startFrame}-${word.text}`}
-            style={{ color: active ? HIGHLIGHT : "#fff" }}
-          >
-            {i > 0 ? " " : ""}
-            {word.text}
-          </span>
-        );
-      })}
+      <span style={group.plate ? PLATE : undefined}>
+        {group.words.map((word, i) => {
+          const next = group.words[i + 1];
+          const active =
+            frame >= word.startFrame && (!next || frame < next.startFrame);
+          return (
+            <span
+              key={`${group.startFrame}-${word.startFrame}-${word.text}`}
+              style={{ color: active ? HIGHLIGHT : "#fff" }}
+            >
+              {i > 0 ? " " : ""}
+              {word.text}
+            </span>
+          );
+        })}
+      </span>
     </p>
   );
 };
@@ -129,10 +142,12 @@ export const TalkingHead: React.FC<TalkingHeadProps> = ({
   hook,
   music,
   zooms,
+  inserts,
 }) => {
   return (
     <AbsoluteFill style={{ backgroundColor: "#000" }}>
       <BaseVideo src={videoSrc} zooms={zooms} />
+      <Inserts inserts={inserts} />
       {music ? <MusicTrack music={music} /> : null}
       <Captions groups={groups} />
       {hook ? (

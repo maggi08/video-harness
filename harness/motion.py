@@ -2,7 +2,9 @@
 
 Таймлайну на слово не верят. Смена крупности подтверждается сравнением кадров ролика с теми же
 кадрами базовой картинки (`rough.mp4`) при масштабе до и после смены: медленный наезд по соседним
-кадрам не виден. Склейка подтверждается скачком между соседними кадрами ролика. Строки с нашим
+кадрам не виден. Край вставки — тем же сравнением: по одну сторону кадр ролика похож на базовую
+картинку, по другую нет; между двумя вставками, как и склейка, — скачком между соседними кадрами
+ролика. Строки с нашим
 текстом в сравнении не участвуют: смена субтитров сменой картинки не считается.
 """
 
@@ -135,6 +137,13 @@ def confirm(
     base = Path(doc["base"]["file"])
     if not base.is_file():
         raise MotionError(f"нет базовой картинки {base.name}: сравнивать смены не с чем")
+    spans = timeline.insert_spans(doc)
+
+    def over_base(e: dict[str, Any]) -> bool:
+        """Край вставки, по одну сторону которого голова."""
+        before, after = (timeline.covered(spans, n) for n in (e["frame"] - 1, e["frame"]))
+        return e["kind"] == timeline.INSERT and before != after
+
     wanted: list[int] = []
     checked: list[int] = []
     for e in events:
@@ -142,6 +151,8 @@ def confirm(
         if e["kind"] == timeline.ZOOM:
             e["pair"] = (f - 1, min(f + e["ramp"], total - 1))
             checked += e["pair"]
+        elif over_base(e):
+            checked += (f - 1, f)
         else:
             wanted += range(max(0, f - NEIGHBOURS - 1), min(total, f + NEIGHBOURS + 1))
     work.mkdir(parents=True, exist_ok=True)
@@ -162,6 +173,18 @@ def confirm(
                 far = difference(ours[n], warp(theirs[n], other), skip, TRIM)
                 seen &= near <= limits["match_max"] and near < limits["match_ratio"] * far
             e["seen"] = seen
+        elif over_base(e):
+            head, other = (f - 1, f) if timeline.covered(spans, f) else (f, f - 1)
+            skip = text_rows(doc, (head, other))
+            near, far = (
+                difference(ours[n], warp(theirs[n], zoom.transform_at(shots, n)), skip, TRIM)
+                for n in (head, other)
+            )
+            e["seen"] = (
+                near <= limits["match_max"]
+                and far >= limits["cut_diff"]
+                and near < limits["match_ratio"] * far
+            )
         else:
             around = [
                 jump(n)

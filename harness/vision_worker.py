@@ -3,13 +3,14 @@ TranscribeTool (там pyobjc), с `-I`. Из пакета `harness` ничег�
 
 stdin — JSON-список путей картинок; stdout — JSON-список ответов в том же порядке:
 `{"face": {"box": [x0, y0, x1, y1], "chin": y, "lips": y} | null, "others": [...],
-"lines": [{"text", "box"}]}`.
+"lines": [{"text", "box"}]}`; с ключом `--words` у строк есть `words`: [{"text", "box"}] по словам.
 Числа — доли кадра от левого верхнего угла (у Vision начало координат — левый нижний, здесь
 перевёрнуто). `lines` заполняются только с ключом `--text`. `face` — самое крупное лицо; в `others` —
 остальные, чья высота не меньше `OTHER_FACE_SHARE` от него (мелкие в толпе не считаются).
 """
 
 import json
+import re
 import sys
 
 import Vision
@@ -47,7 +48,26 @@ def _pick(found):
     return ranked[0], [f for f in ranked[1:] if f.boundingBox().size.height >= least]
 
 
-def _read(path, want_text):
+def _box(observation):
+    box = observation.boundingBox()
+    x, y, w, h = box.origin.x, box.origin.y, box.size.width, box.size.height
+    return [x, 1 - y - h, x + w, 1 - y]
+
+
+def _words(candidate):
+    """Слова строки с их рамками; диапазон Vision считает в единицах UTF-16."""
+    text = str(candidate.string())
+    out = []
+    for m in re.finditer(r"\S+", text):
+        start = len(text[: m.start()].encode("utf-16-le")) // 2
+        length = len(m.group().encode("utf-16-le")) // 2
+        found, _ = candidate.boundingBoxForRange_error_((start, length), None)
+        if found is not None:
+            out.append({"text": m.group(), "box": _box(found)})
+    return out
+
+
+def _read(path, want_text, want_words):
     handler = Vision.VNImageRequestHandler.alloc().initWithURL_options_(
         NSURL.fileURLWithPath_(path), None
     )
@@ -68,16 +88,18 @@ def _read(path, want_text):
         best = observation.topCandidates_(1)
         if not best:
             continue
-        box = observation.boundingBox()
-        x, y, w, h = box.origin.x, box.origin.y, box.size.width, box.size.height
-        lines.append({"text": str(best[0].string()), "box": [x, 1 - y - h, x + w, 1 - y]})
+        line = {"text": str(best[0].string()), "box": _box(observation)}
+        if want_words:
+            line["words"] = _words(best[0])
+        lines.append(line)
     face = None if main_face is None else _face(main_face)
     return {"face": face, "others": [_face(f) for f in others], "lines": lines}
 
 
 def main():
     want_text = "--text" in sys.argv[1:]
-    json.dump([_read(path, want_text) for path in json.load(sys.stdin)], sys.stdout)
+    want_words = "--words" in sys.argv[1:]
+    json.dump([_read(path, want_text, want_words) for path in json.load(sys.stdin)], sys.stdout)
 
 
 if __name__ == "__main__":

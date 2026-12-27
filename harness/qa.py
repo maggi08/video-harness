@@ -3,7 +3,7 @@
 Допуски читаются только из `config/tolerances.yaml` (AC-4.6): ни параметра функции, ни флага
 CLI, ни переменной окружения, которые их меняют. Вердикты:
 PASS/FAIL — блокирующие строки (формат, громкость, громкость по кускам речи, хук, субтитры,
-безопасная зона, лицо не закрыто, в «динамике» статика, длительность из заявки); «справочно» — темп, число планов, медиана плана и
+безопасная зона, лицо не закрыто, в «динамике» статика и вставки, длительность из заявки); «справочно» — темп, число планов, медиана плана и
 длительность против образца; «не проверено» — сверка субтитров с речью для языка вне
 `config/cut.yaml: full_languages`. Код выхода ≠ 0 только при FAIL.
 
@@ -349,6 +349,8 @@ class OwnText:
     hook: tuple[float, float, list[str]] | None
     # `.srt` не знает титра: в окне хука строка, не опознанная как реплика, считается нашей
     unknown_hook_until: float | None = None  # только для .srt: титра в файле нет
+    inserts: tuple[tuple[float, float], ...] = ()  # когда на экране вставка: (с, до)
+    boxes: tuple[tuple[float, float, float, float], ...] = ()  # (с, до, верх, низ) нашего текста
 
     def _subtitle_pool(self, t: float) -> list[str]:
         # группа показана целиком, пока видна: в кадре слова до и после текущего
@@ -359,10 +361,29 @@ class OwnText:
             return self.hook[2]
         return []
 
+    def _on_insert_elsewhere(self, t: float, y: float | None) -> bool:
+        """Строка на вставке вне места нашей подписи и титра: это текст самой вставки."""
+        if y is None or not any(a <= t < b for a, b in self.inserts):
+            return False
+        return not any(
+            a - OWN_TEXT_PAD_S <= t <= b + OWN_TEXT_PAD_S and top <= y <= bottom
+            for a, b, top, bottom in self.boxes
+        )
+
     def owns(
-        self, t: float, text: str, similarity: float, fold: Callable[[str], str] = measure.fold
+        self,
+        t: float,
+        text: str,
+        similarity: float,
+        fold: Callable[[str], str] = measure.fold,
+        y: float | None = None,
     ) -> bool:
-        """Не меньше половины слов строки нечётко совпало со словами подписи, видимой в кадре, или титра."""
+        """Не меньше половины слов строки нечётко совпало со словами подписи, видимой в кадре, или титра.
+
+        `y` — середина строки, доля высоты: во время вставки нашим считается только текст на месте
+        подписи или титра, даже если слова совпали (текст скриншота повторяет речь)."""
+        if self._on_insert_elsewhere(t, y):
+            return False
         for pool in (self._subtitle_pool(t), self._hook_pool(t)):
             if _matches(text, pool, similarity, fold):
                 return True
@@ -419,6 +440,8 @@ def read_own_text(path: Path | None, hook_window_s: float | None = None) -> OwnT
     groups: list[tuple[float, float, list[str]]] = []
     hook = None
     unknown_hook_until: float | None = None
+    inserts: list[tuple[float, float]] = []
+    boxes: list[tuple[float, float, float, float]] = []
     try:
         if path.suffix.lower() == ".srt":
             unknown_hook_until = hook_window_s
@@ -439,9 +462,15 @@ def read_own_text(path: Path | None, hook_window_s: float | None = None) -> OwnT
             h = doc.get("hook")
             if isinstance(h, dict) and h.get("text"):
                 hook = (float(h["start"]), float(h["end"]), [measure.fold(x) for x in _tokens(str(h["text"]))])
-    except (OSError, ValueError, KeyError, TypeError):
+            inserts = [(float(i["start"]), float(i["end"])) for i in doc.get("inserts") or []]
+            boxes = [
+                (float(x["start"]), float(x["end"]), float(x["box"][0]), float(x["box"][1]))
+                for x in [*(doc.get("groups") or []), *([h] if isinstance(h, dict) else [])]
+                if x.get("box")
+            ]
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
         return None
-    return OwnText(groups, hook, unknown_hook_until)
+    return OwnText(groups, hook, unknown_hook_until, tuple(inserts), tuple(boxes))
 
 
 def _split_lines(
@@ -462,7 +491,7 @@ def _split_lines(
             y0, y1 = float(line["box"][1]), float(line["box"][3])
             item = {"t": t, "text": text, "y0": y0, "y1": y1,
                     "outside": y0 < top - 1e-9 or y1 > bottom + 1e-9}  # fmt: skip
-            (ours if own is None or own.owns(t, text, similarity) else other).append(item)
+            (ours if own is None or own.owns(t, text, similarity, y=(y0 + y1) / 2) else other).append(item)
     return ours, other
 
 
@@ -608,7 +637,9 @@ def face_row(
     """
     forehead = _tol(tolerances, "face", "forehead")
     similarity = _tol(tolerances, "subtitles", "name_similarity")
-    faced = [f for f in frames if f["face"]]
+    # под вставкой голова закрыта: лицо, найденное там, не говорящего
+    hidden = [] if own is None else [(round(a * fps), round(b * fps)) for a, b in own.inserts]
+    faced = [f for f in frames if f["face"] and not timeline.covered(hidden, f["frame"])]
     if not faced:
         return _face_row("лица нет", INFO, ["лицо ни на одном кадре не найдено"])
     if own is None and not shown and not any(f.get("lines") for f in faced):
@@ -698,6 +729,37 @@ def check_face(
 # --- статика («динамика») -------------------------------------------------------------------
 
 
+def _timeline_beside(video: Path) -> tuple[dict[str, Any] | None, str]:
+    """(таймлайн рядом с роликом, почему его нет)."""
+    path = video.parent / timeline.FILE_NAME
+    if not path.is_file():
+        return None, f"нет {timeline.FILE_NAME} рядом с роликом: смены проверить не по чему"
+    try:
+        return timeline.load(path), ""
+    except timeline.TimelineError as exc:
+        return None, str(exc)
+
+
+def inserts_row(video: Path) -> list[dict[str, Any]]:
+    """Вставка из плана, которой не нашлось места (фраза пропала после новой нарезки), — FAIL.
+    Что поставленные видны в ролике, проверяет «статика»."""
+    doc, _ = _timeline_beside(video)
+    lost = doc.get("lost") if doc else None
+    if not lost:
+        return []
+    return [
+        _row(
+            "inserts",
+            "вставки",
+            f"не поставлено {len(lost)}",
+            "—",
+            "все из inserts.yaml",
+            FAIL,
+            details=_truncated(lost, lambda x: display_name(x, 300)),
+        )
+    ]
+
+
 def static_row(
     paths: dict[str, Any],
     video: Path,
@@ -708,13 +770,7 @@ def static_row(
 ) -> list[dict[str, Any]]:
     """Самый длинный отрезок без смены картинки. Строка есть только в «динамике» — по заявке или по
     `timeline.json` рядом с роликом. Смены берутся из таймлайна, засчитываются только видимые."""
-    path = video.parent / timeline.FILE_NAME
-    doc, problem = None, f"нет {timeline.FILE_NAME} рядом с роликом: смены проверить не по чему"
-    if path.is_file():
-        try:
-            doc, problem = timeline.load(path), ""
-        except timeline.TimelineError as exc:
-            problem = str(exc)
+    doc, problem = _timeline_beside(video)
     if mode != request.MODE_DYNAMIC and (doc is None or doc["mode"] != request.MODE_DYNAMIC):
         return []
     limits = {
@@ -756,7 +812,8 @@ def static_row(
         f"с {fmt(z['startFrame'] / fps, 2)} с: масштаб {fmt(z['scale'], 2)} выше {fmt(limits['max_scale'], 2)}"
         for z in big[:MAX_LISTED]
     ]
-    failed = bool(big) or longest > limits["max_static_s"] + 1e-9
+    lost_edge = any(e["kind"] == timeline.INSERT for e in unseen)  # вставки в ролике нет
+    failed = bool(big) or lost_edge or longest > limits["max_static_s"] + 1e-9
     return [
         _row(
             "static",
@@ -1230,6 +1287,7 @@ def run_qa(
     rows += zone_rows(frames, why_no_frames, tolerances, own)
     rows.append(check_face(paths, video, m, work_dir, own, read_shown(subs_path), tolerances))
     rows += static_row(paths, video, m, work_dir, req.mode, tolerances)
+    rows += inserts_row(video)
     rows += request_duration_row(m, req, tolerances)
     rows += reference_rows(m, reference, tolerances)
     failed = [r["id"] for r in rows if r["verdict"] == FAIL]
