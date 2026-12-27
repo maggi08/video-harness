@@ -877,7 +877,7 @@ def test_a_heic_photo_is_converted_with_its_rotation_and_the_source_is_kept(tmp_
     (item,) = inserts.load(PATHS, tmp_path, MAX_S)
     out = inserts.prepare(PATHS, item, tmp_path / "cache", MAX_S)
     assert photo.read_bytes() == before and [p.name for p in (tmp_path / "cache").iterdir()] == [out.name]
-    size = inserts.image_size(PATHS, out)
+    size = inserts.image_size(out)
     if kind == inserts.SCREENSHOT:
         assert size == ((480, 640) if turned else (640, 480))
     else:

@@ -778,13 +778,17 @@ def moments(doc: dict[str, Any]) -> list[tuple[str, int]]:
     return out
 
 
-def style_sheet(paths: dict[str, Any], cells: list[list[Path]], dest: Path, work: Path) -> None:
-    """Кадры `cells` (строка — момент, столбец — стиль) одним листом; над столбцом — имя стиля."""
+def style_sheet(paths: dict[str, Any], cells: list[list[Path]], dest: Path) -> None:
+    """Кадры `cells` (строка — момент, столбец — стиль) одним листом; над столбцом — имя стиля.
+
+    Пути идут только аргументами: в тексте фильтра апостроф или двоеточие из имени папки ролика
+    ломали бы граф. Имена стилей постоянные и таких знаков не содержат."""
     width = round(assemble.FRAME_W * SHEET_SCALE)
     cmd = [*audio.ffmpeg_cmd(paths), "-y"]
     for row in cells:
         for cell in row:
-            cmd += ["-i", str(cell)]
+            # `%` в имени папки — буква, а не шаблон последовательности кадров
+            cmd += ["-f", "image2", "-pattern_type", "none", "-i", str(cell)]
     font = next(f for f in qa.FONT_CANDIDATES if Path(f).is_file())
     chain, columns = [], len(styles.STYLES)
     for n in range(len(cells) * columns):
@@ -796,10 +800,8 @@ def style_sheet(paths: dict[str, Any], cells: list[list[Path]], dest: Path, work
     body = f"{rows}vstack=inputs={len(cells)}" if len(cells) > 1 else f"{rows}null"
     labels = []
     for k, style in enumerate(styles.STYLES):
-        text = work / f"label-{k}.txt"
-        text.write_text(style.name, encoding="utf-8")
         labels.append(
-            f"drawtext=fontfile='{font}':textfile='{text}':fontsize=32:fontcolor=black:"
+            f"drawtext=fontfile='{font}':text='{style.name}':fontsize=32:fontcolor=black:"
             f"x={k * (width + 8)}+({width + 8}-tw)/2:y=12"
         )
     chain.append(f"{body},pad=iw:ih+56:0:56:color=white,{','.join(labels)}[out]")
@@ -882,7 +884,7 @@ def _draw_sheet(
         columns.append(
             assemble.stills(paths, built["doc"], built["video"], [n for _, n in frames], folder)
         )
-    style_sheet(paths, [list(row) for row in zip(*columns)], sheet, tmp)
+    style_sheet(paths, [list(row) for row in zip(*columns)], sheet)
     # общее для трёх стилей (отказ Vision, непоставленная вставка) — один раз, остальное по стилям
     common = [n for n in notes[0] if all(n in other for other in notes[1:])]
     lines += [display_name(n, 600) for n in common]

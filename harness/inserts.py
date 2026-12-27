@@ -589,7 +589,7 @@ def _convert(paths: dict[str, Any], item: Insert, source: Path, dest: Path, max_
     part.replace(dest)
 
 
-def image_size(paths: dict[str, Any], image: Path) -> tuple[int, int]:
+def image_size(image: Path) -> tuple[int, int]:
     """(ширина, высота) приведённой PNG: из заголовка файла."""
     head = image.read_bytes()[:24]
     return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
@@ -682,7 +682,7 @@ def _window(
 ) -> tuple[Path, list[dict[str, float]]]:
     """Очень длинный снимок страницы вырезается вокруг маркера (без него — сверху): целиком его не
     показать, а уменьшенная копия размыла бы буквы. Возвращает (файл, полосы в долях выреза)."""
-    width, height = image_size(paths, image)
+    width, height = image_size(image)
     keep = width * SHOT_ASPECT
     if height <= keep:
         return image, markers
@@ -763,7 +763,7 @@ def layer(
                 top_edge = max(zone_top, (title[1] + placement.MARGIN_PX) / placement.FRAME_H)
                 extra["clipTop"] = round(top_edge * placement.FRAME_H, 1)
             extra["box"], origin = shot_box(
-                *image_size(paths, file), top_edge, captions_top, extra["markers"]
+                *image_size(file), top_edge, captions_top, extra["markers"]
             )
             if origin != 0.5:
                 extra["zoomOrigin"] = origin

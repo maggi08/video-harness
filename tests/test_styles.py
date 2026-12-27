@@ -528,6 +528,50 @@ def test_ac_6_4_reel_styles_makes_a_sheet_without_a_render_or_a_version(tmp_path
     assert width == 3 * cell and height == 2 * (round(1920 * reel.SHEET_SCALE) + 8) + 56
 
 
+@needs_media
+@pytest.mark.parametrize("size", ["1080x1920", "1920x1080"])
+@pytest.mark.parametrize("answers", [True, False])
+def test_reel_styles_asks_vision_once_for_the_same_frames(size, answers, tmp_path, monkeypatch):
+    cut_dir = tmp_path / "work" / "cut"
+    cut_dir.mkdir(parents=True)
+    _ffmpeg("-f", "lavfi", "-i", f"color=c=gray:s={size}:r=30:d=6", *BT709, str(cut_dir / "rough.mp4"))
+    words = [{"w": w, "start": i * 0.5, "end": i * 0.5 + 0.45} for i, w in enumerate(["раз", "два", "три"])]
+    (cut_dir / "words.cut.json").write_text(
+        json.dumps({"language": "ru", "full": True, "words": words}), encoding="utf-8"
+    )
+    calls: list[int] = []
+    seen = _seen((0, (0.35, 0.6)))
+
+    def video_frames(paths, video, numbers, work, **kw):
+        calls.append(len(numbers))
+        if not answers:
+            raise vision.VisionError("Vision не ответил")
+        return seen(paths, video, numbers, work)
+
+    monkeypatch.setattr(vision, "video_frames", video_frames)
+    monkeypatch.setattr(assemble, "stills", lambda paths, doc, video, numbers, work: [work] * len(numbers))
+    monkeypatch.setattr(reel, "style_sheet", lambda *a: None)
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    lines: list[str] = []
+    reel._draw_sheet(PATHS, request.Request(), cut_dir, tmp_path / "s.jpg", tmp, lambda _: None, lines)
+    assert len(calls) == 1
+    # отказ из памяти виден в отчёте так же, как первый
+    assert any("Vision не ответил" in line for line in lines) != answers
+
+
+@needs_media
+@needs_render
+def test_reel_styles_takes_any_folder_name(tmp_path, capsys, monkeypatch):
+    fake_transcribe(monkeypatch)
+    monkeypatch.setattr(vision, "video_frames", _seen((0, (0.45, 0.75))))
+    base = tmp_path / "don't 12:30, a\\b 100% %d [x]"
+    base.mkdir()
+    folder, _ = _studio(base, "язык: ru\nroll a: {roll}\n")
+    assert cli.main(["reel", "styles", "--dir", str(folder)]) == 0, capsys.readouterr().out
+    assert _size(folder / reel.SHEET_NAME)[0] == 3 * (round(1080 * reel.SHEET_SCALE) + 8)
+
+
 def _size(image: Path) -> tuple[int, int]:
     from harness import probe
 

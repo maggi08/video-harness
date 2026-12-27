@@ -43,13 +43,18 @@ def gray_frames(
     crop: dict[str, Any] | None = None,
 ) -> dict[int, bytes]:
     """Кадры `numbers` в оттенках серого размером `size`; `crop` — окно кропа из таймлайна."""
-    numbers = sorted(set(numbers))
+    numbers = sorted({int(n) for n in numbers})
     if not numbers:
         return {}
     w, h = size
     chain = [f"select='{vision._any_of([f'eq(n,{n})' for n in numbers])}'"]
     if crop:
-        chain.append(f"crop={crop['width']}:{crop['height']}:{crop['x']}:{crop['y']}")
+        # в фильтр идут только целые: строка из чужого `timeline.json` добавила бы свои фильтры
+        try:
+            cw, ch, x, y = (int(crop[k]) for k in ("width", "height", "x", "y"))
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise MotionError("окно кропа таймлайна — не целые числа") from exc
+        chain.append(f"crop={cw}:{ch}:{x}:{y}")
     chain += [f"scale={w}:{h}:flags=area", "format=gray"]
     with tempfile.TemporaryDirectory(prefix="motion-", dir=work) as tmp:
         script, raw = Path(tmp) / "filter.txt", Path(tmp) / "frames.gray"
@@ -159,7 +164,8 @@ def confirm(
     total = doc["durationFrames"]
     shots = doc["layers"]["zooms"]
     base = Path(doc["base"]["file"])
-    if not base.is_file():
+    # полный путь: относительное «имя:…» ffmpeg прочитал бы как протокол
+    if not (base.is_absolute() and base.is_file()):
         raise MotionError(f"нет базовой картинки {base.name}: сравнивать смены не с чем")
     spans = timeline.hidden_spans(doc)
     plates = timeline.plates(doc)

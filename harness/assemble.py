@@ -545,6 +545,38 @@ def place_captions(
     return out, shown_places, hidden
 
 
+def one_line_over_digits(
+    pieces: list[dict[str, Any]],
+    digits: list[tuple[int, int]],
+    zone_bottom: float,
+    style: Style,
+    notes: list[str],
+    fps: int,
+) -> list[dict[str, Any]]:
+    """Под крупной цифрой место на одну строку (`_captions_top`): слово шире строки, оставшееся в двух,
+    уменьшается до одной, а не помещается и кеглем `MIN_SIZE` — обрезается («…»)."""
+    out = []
+    for piece in pieces:
+        text = " ".join(w["text"] for w in piece["words"])
+        size = piece["fontSize"]
+        under = any(a < piece["endFrame"] and piece["startFrame"] < b for a, b in digits)
+        if not under or count_lines(text, size, style=style) == 1:
+            out.append(piece)
+            continue
+        while count_lines(text, size, style=style) > 1 and size - SIZE_STEP >= MIN_SIZE:
+            size -= SIZE_STEP
+        fitted = text
+        while count_lines(fitted, size, style=style) > 1:
+            fitted = fitted.rstrip("…")[:-1] + "…"
+        words = piece["words"]
+        if fitted != text:
+            words = [{**words[0], "text": fitted}]
+            notes.append(f"субтитры с {piece['startFrame'] / fps:.2f} с: под цифрой слово обрезано («…»)")
+        bottom = round(caption_bottom_px(size, zone_bottom, style), 1)
+        out.append({**piece, "fontSize": size, "bottomPx": bottom, "words": words})
+    return out
+
+
 def over_inserts(
     groups: list[dict[str, Any]],
     placed: list[dict[str, Any]],
@@ -579,7 +611,8 @@ def over_inserts(
         pieces += own
     pieces.sort(key=lambda p: p["startFrame"])
     # вставки без цифр и титра: только там `settle` волен выбирать место
-    unused = timeline.free_spans(sorted(busy or []), end)
+    # цифра и титр пересекаются, а `free_spans` ждёт отрезки без пересечений
+    unused = timeline.free_spans(measure.merge_spans(busy or [], 0), end)
     bare = [(max(a, c), min(b, d)) for a, b in spans for c, d in unused if max(a, c) < min(b, d)]
     pieces = settle(pieces, whole, bare, plates, round(PAUSE_BREAK_S * fps))
 
@@ -1537,13 +1570,19 @@ def run_assemble(
         numbers = sorted({*usual, *dense, *edges})
         faces, status, reason = [], "ok", None
         try:
-            key = (str(video), tuple(numbers))
-            if seen_faces is not None and key in seen_faces:
-                faces = seen_faces[key]
-            else:
-                faces = vision.video_frames(paths, video, numbers, work)
+            # ключ — по чему кадры сняты: приведённая копия лежит каждый раз в новой временной папке
+            key = (str(rough), tuple(sorted((crop or {}).get("scaled", {}).items())), tuple(numbers))
+            found = None if seen_faces is None else seen_faces.get(key)
+            if found is None:
+                try:
+                    found = vision.video_frames(paths, video, numbers, work)
+                except vision.VisionError as exc:
+                    found = exc  # отказ тоже запоминается: второй раз попытки не тратятся
                 if seen_faces is not None:
-                    seen_faces[key] = faces
+                    seen_faces[key] = found
+            if isinstance(found, vision.VisionError):
+                raise found
+            faces = found
         except vision.VisionError as exc:
             status, reason = "failed", str(exc)
         if status == "ok" and not any(f["face"] for f in faces):
@@ -1656,9 +1695,10 @@ def run_assemble(
         insert_notes += made
         notes += fit
         # крупная цифра и титр занимают верх: подпись туда не переносится и не растягивается
-        busy = [(p.start, p.end) for p in planned if p.insert.kind == inserts.DIGIT]
-        busy += [(0, hook["endFrame"])] if hook else []
+        digits = [(p.start, p.end) for p in planned if p.insert.kind == inserts.DIGIT]
+        busy = [*digits, *([(0, hook["endFrame"])] if hook else [])]
         shown = over_inserts(groups, placed_groups, spans, plates, insert_layer, style, fps, busy)
+        shown = one_line_over_digits(shown, digits, zone["bottom"], style, notes, fps)
         shown = plate_captions(shown, insert_layer, style)
         places, hidden = places_under_inserts(places, hidden, spans, total, plates)
         card_items, card_notes = card_layer(

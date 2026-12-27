@@ -1257,7 +1257,7 @@ def frame_sheet(
         old.unlink()
     cmd = [
         *audio.ffmpeg_cmd(paths), "-y", "-i", str(video), "-an", "-vf", vf,
-        "-fps_mode", "passthrough", "-q:v", "4", str(out_dir / "sheet-%02d.jpg"),
+        "-fps_mode", "passthrough", "-q:v", "4", audio.sequence_path(out_dir, "sheet-%02d.jpg"),
     ]  # fmt: skip
     try:
         audio.run_ffmpeg(cmd, timeout, "лист кадров")

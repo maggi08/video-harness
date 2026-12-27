@@ -122,7 +122,7 @@ def extract(paths: dict[str, Any], video: Path, numbers: list[int], out_dir: Pat
     script = out_dir / "select.txt"
     script.write_text(f"select='{picked}'", encoding="utf-8")
     cmd = [*audio.ffmpeg_cmd(paths), "-y", "-i", str(video), "-an", "-/filter:v", str(script),
-           "-fps_mode", "passthrough", "-q:v", "3", str(out_dir / "f%05d.jpg")]  # fmt: skip
+           "-fps_mode", "passthrough", "-q:v", "3", audio.sequence_path(out_dir, "f%05d.jpg")]  # fmt: skip
     try:
         audio.run_ffmpeg(cmd, EXTRACT_TIMEOUT_S, "кадры для Vision")
     except audio.FfmpegError as exc:

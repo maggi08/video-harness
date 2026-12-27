@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from harness import assemble, audio, config, cut, probe, reel, request, timeline
+from harness import assemble, audio, config, cut, motion, probe, qa, reel, request, timeline
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_cut import OUT, _doc, needs_media
@@ -324,3 +324,76 @@ def test_cut_keeps_the_picture_to_its_last_frame_and_no_further(
     assert taken[-1] == 119 and frames[-1][1] == lead + 120
     rough = _md5s(_ffmpeg("-i", str(out / "rough.mp4"), "-map", "0:v", "-f", "framemd5", "-"))
     assert len(rough) == len(taken)
+
+
+# --- чужой `timeline.json`: в фильтры ffmpeg идут только проверенные числа --------------------------
+
+
+CROP = {"x": 0, "y": 0, "width": 2, "height": 2, "source_width": 108, "source_height": 192}
+
+
+def _no_ffmpeg(monkeypatch) -> None:
+    monkeypatch.setattr(audio, "run_ffmpeg", lambda *a: pytest.fail("ffmpeg запущен"))
+
+
+def _injected(marker: Path) -> str:
+    return f"2:2:0:0,metadata=mode=print:file={marker}"
+
+
+@pytest.mark.parametrize(
+    ("spoil", "named"),
+    [
+        (lambda d, m: d["base"]["crop"].update(width=_injected(m)), r"base\.crop\.width"),
+        (lambda d, m: d["base"]["crop"].update(y=_injected(m)), r"base\.crop\.y"),
+        (lambda d, m: d["base"]["crop"].update(height=2.5), r"base\.crop\.height"),
+        (lambda d, m: d["base"]["crop"].update(x=True), r"base\.crop\.x"),
+        (lambda d, m: d["base"]["crop"].pop("x"), r"base\.crop\.x"),
+        (lambda d, m: d["base"].update(crop=_injected(m)), r"base\.crop"),
+        (lambda d, m: d["base"]["crop"].update(x=-1), r"base\.crop"),
+        (lambda d, m: d["base"]["crop"].update(width=0), r"base\.crop"),
+        (lambda d, m: d["base"]["crop"].update(x=108), r"base\.crop"),
+        (lambda d, m: d["base"]["crop"].update(height=193), r"base\.crop"),
+        (lambda d, m: d.update(width=10**9), "width"),
+        (lambda d, m: d.update(fps=0), "fps"),
+        (lambda d, m: d["clips"][0].update(startFrame=-5), r"clips\[0\]\.startFrame"),
+        (lambda d, m: d["layers"]["title"].update(endFrame=10**30), r"title\.endFrame"),
+        (lambda d, m: d["layers"]["subtitles"][0].update(bottomPx=float("inf")), "bottomPx"),
+    ],
+)
+def test_a_forged_timeline_is_refused_before_ffmpeg(spoil, named, tmp_path, monkeypatch):
+    _no_ffmpeg(monkeypatch)
+    marker = tmp_path / "marker.txt"
+    doc = _timeline()
+    doc["mode"] = request.MODE_DYNAMIC
+    doc["base"] = {"file": str(tmp_path / "reel.mp4"), "crop": dict(CROP)}
+    timeline.validate(doc)
+    spoil(doc, marker)
+    timeline.save(doc, tmp_path / timeline.FILE_NAME)
+    (tmp_path / "reel.mp4").write_bytes(b"")
+
+    with pytest.raises(timeline.TimelineError, match=named):
+        timeline.load(tmp_path / timeline.FILE_NAME)
+    (row,) = qa.static_row(
+        PATHS, tmp_path / "reel.mp4", {"fps": FPS, "duration_s": 1.0}, tmp_path / "work",
+        request.MODE_DYNAMIC, TOL,
+    )  # fmt: skip
+    assert row["verdict"] != qa.PASS
+    assert not marker.exists()
+
+
+def test_the_frame_reader_takes_only_whole_numbers_from_the_crop(tmp_path, monkeypatch):
+    _no_ffmpeg(monkeypatch)
+    crop = {**CROP, "width": _injected(tmp_path / "marker.txt")}
+    with pytest.raises(motion.MotionError, match="не целые"):
+        motion.gray_frames(PATHS, tmp_path / "v.mp4", [0], motion.GRID, tmp_path, crop)
+    assert not (tmp_path / "marker.txt").exists()
+
+
+def test_a_relative_base_is_not_handed_to_ffmpeg(tmp_path, monkeypatch):
+    _no_ffmpeg(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "concat:a").write_bytes(b"")
+    doc = _timeline()
+    doc["base"] = {"file": "concat:a"}
+    with pytest.raises(motion.MotionError, match="нет базовой картинки"):
+        motion.confirm(PATHS, tmp_path / "v.mp4", doc, tmp_path, TOL["dynamics"])

@@ -40,8 +40,10 @@ from test_inserts import (
     DYNAMIC,
     PATHS,
     TOL,
+    WORDS,
     _broll,
     _build,
+    _copy_render,
     _cut_dir,
     _ffmpeg,
     _group,
@@ -470,10 +472,10 @@ def test_a_very_long_page_keeps_its_width_and_is_cut_around_the_marker(tmp_path)
     page = _image(tmp_path / "long.png", size="1180x9000")
     item = inserts.Insert(1, inserts.SCREENSHOT, "как", None, page, 2.0, None, False)
     file = inserts.prepare(PATHS, item, tmp_path / "cache", 4.0)
-    assert inserts.image_size(PATHS, file) == (1180, 9000), "буквы не уменьшаются"
+    assert inserts.image_size(file) == (1180, 9000), "буквы не уменьшаются"
     mark = {"left": 0.1, "top": 0.8, "width": 0.5, "height": 0.01}
     window, (moved,) = inserts._window(PATHS, file, [mark])
-    width, height = inserts.image_size(PATHS, window)
+    width, height = inserts.image_size(window)
     assert (width, height) == (1180, 4 * 1180)
     top = 9000 - height  # полосы у низа страницы: вырез упирается в её конец
     assert moved["top"] * height + top == pytest.approx(7200, abs=2)
@@ -719,3 +721,19 @@ def test_a_long_range_with_two_word_units_and_words_after_it_is_not_refused(styl
     fit = cards.digit_fit("5 млн тг - 10 млн тг в год", None, style=style)
     assert f"{fit['number']} {fit['unit']}" == "5 млн тг - 10 млн тг в год"
     assert fit["fontSize"] >= cards.RANGE_MIN
+
+
+def test_a_long_word_under_a_digit_stays_off_its_caption(tmp_path, monkeypatch):
+    monkeypatch.setattr(assemble, "render", _copy_render)
+    words = [{**w, "w": "достопримечательности,"} if n == 11 else w for n, w in enumerate(WORDS)]
+    folder = _folder(tmp_path / "reel", _digit("режем паузы", "1 250 ₸", подпись="экономия в день", длительность=2))
+    res = _build(folder, _cut_dir(tmp_path, words=words), monkeypatch, head=DYNAMIC + "стиль: новостной\n")
+    (digit,) = res["doc"]["layers"]["cards"]
+    style = styles.of("новостной")
+    (group,) = [g for g in res["doc"]["layers"]["subtitles"] if g["words"][0]["text"] == "достопримечательности,"]
+    assert digit["startFrame"] <= group["startFrame"] < digit["endFrame"]
+    assert placement.count_lines(group["words"][0]["text"], group["fontSize"], style=style) == 1
+    top, _ = placement.text_box(
+        placement.block_top(group["bottomPx"], group["fontSize"], 1, style), group["fontSize"], 1, style
+    )
+    assert top >= digit["box"][1]

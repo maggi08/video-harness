@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,18 @@ INSERT = "вставка"
 CARD = "плашка на экране"
 
 _NUM = (int, float)
+# границы чисел из `timeline.json`: файл лежит рядом с роликом и может быть чужим, а кадры и окно кропа
+# уходят в фильтры ffmpeg
+_MAX_SIDE = 16384
+_MAX_FRAMES = 10**7  # 92 часа при 30 кадрах/с
+_FRAME_LIMITS = dict.fromkeys(("inFrame", "outFrame", "startFrame", "endFrame", "rampFrames"), (0, _MAX_FRAMES))
+_HEAD_LIMITS = {  # поля верхнего уровня: `height` шапки без строки текста — ноль, это другое поле
+    "fps": (1, 240),
+    "width": (1, _MAX_SIDE),
+    "height": (1, _MAX_SIDE),
+    "durationFrames": (1, _MAX_FRAMES),
+}
+_CROP = dict.fromkeys(("width", "height", "x", "y", "source_width", "source_height"), int)
 _FIELDS: dict[str, Any] = {
     "version": int,
     "fps": int,
@@ -241,6 +254,21 @@ def _check(obj: Any, spec: dict[str, Any], where: str) -> None:
             raise TimelineError(f"timeline.json: нет обязательного поля «{field}»")
         if not isinstance(obj[name], kind) or isinstance(obj[name], bool):
             raise TimelineError(f"timeline.json: поле «{field}» не того типа")
+        if isinstance(obj[name], float) and not math.isfinite(obj[name]):
+            raise TimelineError(f"timeline.json: поле «{field}» — не конечное число")
+        low, high = (_FRAME_LIMITS if where else _FRAME_LIMITS | _HEAD_LIMITS).get(name, (None, None))
+        if low is not None and not low <= obj[name] <= high:
+            raise TimelineError(f"timeline.json: поле «{field}» вне границ")
+
+
+def _check_crop(crop: Any) -> None:
+    """Окно кропа: целые числа внутри кадра записи (`fit.py`)."""
+    _check(crop, _CROP, "base.crop")
+    for side, at, size in (("source_width", "x", "width"), ("source_height", "y", "height")):
+        frame, start, length = crop[side], crop[at], crop[size]
+        # +1: начало и размер окна округляются порознь
+        if not (0 < frame <= _MAX_SIDE and 0 < length <= frame and 0 <= start <= frame - length + 1):
+            raise TimelineError(f"timeline.json: окно «base.crop» ({at}, {size}) вне кадра")
 
 
 def validate(doc: Any) -> dict[str, Any]:
@@ -257,6 +285,8 @@ def validate(doc: Any) -> dict[str, Any]:
             f"timeline.json: поле «style» — неизвестный стиль; есть: {', '.join(styles.BY_NAME)}"
         )
     _check(doc["base"], {"file": str}, "base")
+    if "crop" in doc["base"]:
+        _check_crop(doc["base"]["crop"])
     for n, clip in enumerate(doc["clips"]):
         _check(clip, _CLIP, f"clips[{n}]")
     layers = doc["layers"]

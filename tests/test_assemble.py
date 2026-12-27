@@ -13,7 +13,19 @@ from pathlib import Path
 
 import pytest
 
-from harness import assemble, audio, cli, config, cut, probe, qa, request, styles, transcribe
+from harness import (
+    assemble,
+    audio,
+    cli,
+    config,
+    cut,
+    placement,
+    probe,
+    qa,
+    request,
+    styles,
+    transcribe,
+)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_cut import OUT, _doc, needs_media
@@ -951,8 +963,17 @@ def test_a_caption_above_the_head_does_not_run_onto_the_title_at_the_end_of_an_i
     assert all(where == "под подбородком" for a, _, where in out if a < title), out
 
 
-def test_no_caption_lands_on_a_digit_or_the_title_in_random_layouts():
-    rng = random.Random(8)
+def test_a_digit_inside_the_title_does_not_free_the_rest_of_the_title():
+    top = ["под подбородком"] * 5
+    top[3] = "над головой"
+    digit, insert, title = (26, 62), (74, 107), 90
+    out = _pieces([digit, insert], top, [digit, (0, title)], (12, 66, 72, 78, 114, 124))
+    assert all(where == "под подбородком" for a, _, where in out if a < title), out
+
+
+@pytest.mark.parametrize("seed", range(1, 13))
+def test_no_caption_lands_on_a_digit_or_the_title_in_random_layouts(seed):
+    rng = random.Random(seed)
     for trial in range(4000):
         cuts = sorted(rng.sample(range(10, 190, 2), 6))
         bounds = tuple(cuts)
@@ -985,3 +1006,27 @@ def test_the_auto_hook_ends_at_a_cut_out_pause():
     assert assemble.auto_hook(words, breaks, FPS) == "сезім болады ма"
     assert assemble.hook_note(None, words, breaks=breaks, fps=FPS) is None
     assert assemble.hook_note(None, words) is not None, "без стыка фраза длиннее пяти слов"
+
+
+# --- длинное слово под цифрой ----------------------------------------------------------------------
+
+LONG_WORD = "достопримечательности,"
+
+
+@pytest.mark.parametrize("name", list(styles.BY_NAME))
+def test_a_long_word_under_a_digit_is_shrunk_to_one_line(name):
+    style = styles.of(name)
+    words = _w([(LONG_WORD, 1.0, 2.0), ("Ж" * 60, 4.0, 5.0)])
+    groups = assemble.layout_groups(words, FPS, 300, zone_bottom=0.75, style=style)
+    notes: list[str] = []
+    long, endless = assemble.one_line_over_digits(groups, [(0, 300)], 0.75, style, notes, FPS)
+    captions_top = assemble._captions_top(0.75, style)
+    for piece in (long, endless):
+        text = " ".join(w["text"] for w in piece["words"])
+        size = piece["fontSize"]
+        assert assemble.count_lines(text, size, style=style) == 1
+        assert placement.block_top(piece["bottomPx"], size, 1, style) >= captions_top
+    assert long["words"][0]["text"] == LONG_WORD, "слово уменьшено, а не обрезано"
+    assert endless["words"][0]["text"].endswith("…") and len(notes) == 1
+    # вне цифры подпись прежняя
+    assert assemble.one_line_over_digits(groups, [(200, 300)], 0.75, style, [], FPS) == groups
