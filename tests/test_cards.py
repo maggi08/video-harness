@@ -165,6 +165,51 @@ def test_a_range_with_signs_stands_whole(value, prefix, number, suffix):
     assert fit["steps"] == [] and fit["fontSize"] >= cards.RANGE_MIN
 
 
+# D18: диапазон — пара с одной и той же единицей или без неё
+@pytest.mark.parametrize(
+    ("value", "number", "unit"),
+    [
+        ("10 000 шагов — 5 км", "10 000", "шагов — 5 км"),
+        ("5 минут - 2 раза", "5", "минут - 2 раза"),
+        ("1 место — 2 года подряд", "1", "место — 2 года подряд"),
+        ("5 млн тг - 10 млн долларов", "5", "млн тг - 10 млн долларов"),
+        ("5 минут - 2 миль", "5", "минут - 2 миль"),
+        ("5 м - 10 минут", "5", "м - 10 минут"),
+        ("1 час - 2 части", "1", "час - 2 части"),
+        ("1 hour - 2 days", "1", "hour - 2 days"),
+    ],
+)
+def test_numbers_with_different_units_are_not_a_range(value, number, unit):
+    fit = cards.digit_fit(value, None)
+    assert (fit["number"], fit["unit"]) == (number, unit)
+    assert cards.parse_value(value).counted
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "1 час - 2 часа", "2 дня — 5 дней", "5 мин - 10", "10-15 мин", "5 000 тг - 10 000 тг в месяц",
+        "1 день - 2 дня", "1 год - 5 лет", "1 место - 5 мест", "5 слова - 10 слов", "1 слово - 2 слова",
+        "1 hour - 2 hours", "1 day - 2 days", "1 box - 2 boxes", "1 minute - 5 minutes",
+        "1 окно - 5 окон", "1 копейка - 5 копеек", "2 чашки - 5 чашек", "1 ребенок - 5 детей",
+        "1 человек - 5 людей", "1 city - 2 cities",
+        "1 story - 2 stories", "1 movie - 5 movies", "1 статья - 5 статей", "1 семья - 5 семей",
+        "1 письмо - 5 писем", "2 человека - 5 человек", "1 человек - 2 человека", "21 человек — 22 человека",
+        "5 мин - 10 минут", "2 минуты - 5 мин", "1 ч - 2 часа", "2 тыс - 3 тысячи", "5 сек - 10 секунд",
+        "1 мес - 3 месяца", "1 foot - 2 feet", "1 кусок - 3 куска", "1 неделя - 2 недель", "1 рубль - 5 рублей",
+    ],
+)
+def test_the_same_unit_or_one_unit_keeps_a_range(value):
+    assert not cards.parse_value(value).counted
+
+
+@pytest.mark.parametrize("style", styles.STYLES, ids=lambda s: s.key)
+def test_a_long_range_with_words_after_it_is_not_refused(style):
+    fit = cards.digit_fit("5 000 тг - 10 000 тг в месяц", None, style=style)
+    shown = f"{fit['number']} {fit['unit']}".strip()
+    assert shown == "5 000 тг - 10 000 тг в месяц" and fit["fontSize"] >= cards.RANGE_MIN
+
+
 @pytest.mark.parametrize("style", styles.STYLES, ids=lambda s: s.key)
 def test_a_long_range_moves_the_second_unit_down_instead_of_refusing(style):
     fit = cards.digit_fit("5 000 тг - 10 000 тг", None, style=style)
@@ -667,3 +712,10 @@ def test_ac_5_6_kazakh_letters_and_tenge_are_drawn_in_a_plate_and_a_digit(tmp_pa
     for offset in (0, len(chars)):
         for a, b in itertools.combinations(range(len(chars)), 2):
             assert differ(offset + a, offset + b) > 8, (offset, chars[a], chars[b])
+
+
+@pytest.mark.parametrize("style", styles.STYLES, ids=lambda s: s.key)
+def test_a_long_range_with_two_word_units_and_words_after_it_is_not_refused(style):
+    fit = cards.digit_fit("5 млн тг - 10 млн тг в год", None, style=style)
+    assert f"{fit['number']} {fit['unit']}" == "5 млн тг - 10 млн тг в год"
+    assert fit["fontSize"] >= cards.RANGE_MIN

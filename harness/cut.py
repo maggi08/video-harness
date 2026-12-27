@@ -367,6 +367,40 @@ def clip_frames(cutlist: dict[str, Any]) -> list[tuple[int, int]]:
         raise CutError(f"cutlist.json: не читаются куски keep/keep_frames: {exc!r}") from exc
 
 
+def pause_breaks(cutlist: dict[str, Any], min_pause_s: float) -> list[tuple[float, float]]:
+    """(стык, где в куске перед ним кончается речь) в секундах `rough.mp4` — стыки, где фраза
+    кончилась: в вырезанном между кусками был дубль или пауза, которая в записи длилась дольше
+    `min_pause_s` (вырезанное плюс `pause_keep_s`, что от неё осталось). Стык после одной запинки
+    фразу не рвёт.
+
+    Зазорам между словами здесь верить нельзя: Whisper растягивает слово на соседнюю паузу."""
+    frames = clip_frames(cutlist)
+    try:
+        keep_s = float((cutlist.get("thresholds") or {}).get("pause_keep_s", 0.0))
+        removals = [
+            (str(r["kind"]), float(r["start"]), float(r["end"]))
+            for r in cutlist.get("removals") or []
+        ]
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise CutError(f"cutlist.json: не читаются вырезы removals: {exc!r}") from exc
+    out: list[tuple[float, float]] = []
+    at = 0
+    for (first, end), (following, _) in itertools.pairwise(frames):
+        at += end - first
+        inside = [
+            (kind, min(b, following / FPS) - max(a, end / FPS))
+            for kind, a, b in removals
+            if min(b, following / FPS) - max(a, end / FPS) > 0.5 / FPS
+        ]
+        if any(
+            kind == "дубль" or (kind.startswith("пауза") and length + keep_s > min_pause_s)
+            for kind, length in inside
+        ):
+            # половина оставленной паузы — по эту сторону стыка
+            out.append((at / FPS, at / FPS - keep_s / 2))
+    return out
+
+
 def filter_graph(keep: list[tuple[float, float]], fade_s: float, has_audio: bool) -> str:
     """Граф ffmpeg: trim/atrim каждого куска, затухание `fade_s` на каждом стыке звука, concat.
 

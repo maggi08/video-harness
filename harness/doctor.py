@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import tempfile
+import zlib
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from harness import ffskill, styles, transcribe
+from harness import ffskill, styles, transcribe, vision
 
 INSTALL_FULL = "brew install ffmpeg-full"
 FFMPEG_FILTERS = (
@@ -242,6 +244,70 @@ def _check_transcribe(paths: dict[str, Any]) -> list[Check]:
     return checks
 
 
+def _blank_png(side: int = 256) -> bytes:
+    """Белый квадрат: картинка для пробного вызова Vision без ffmpeg и фикстур."""
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(kind + data).to_bytes(4, "big")
+        return len(data).to_bytes(4, "big") + kind + data + crc
+
+    size = side.to_bytes(4, "big")
+    pixels = zlib.compress((b"\0" + b"\xff" * side) * side)  # серый, 8 бит
+    head = size + size + bytes((8, 0, 0, 0, 0))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + chunk(b"IDAT", pixels) + chunk(b"IEND", b"")
+
+
+def _create_venv(paths: dict[str, Any]) -> str:
+    """Команды, когда интерпретатора TranscribeTool нет: ставить пакет ещё некуда (worktree, если
+    нет и его, — по `config/paths.yaml`, затем venv и зависимости вместе с Vision)."""
+    tdir, python = paths["transcribe_dir"], Path(paths["transcribe_python"])
+    steps = []
+    if not Path(tdir).is_dir():
+        steps.append(
+            "git -C ~/programming/TranscribeTool worktree add --detach "
+            f"{tdir} {paths['transcribe_ref']}"
+        )
+    steps += [
+        f"uv venv --python 3.13 {python.parent.parent}",
+        f"uv pip install --python {python} -r {tdir}/requirements.txt pyobjc-framework-Vision",
+    ]
+    return " && ".join(steps)
+
+
+def _check_vision(paths: dict[str, Any]) -> Check:
+    """Настоящий вызов Vision (лицо и текст): импорта мало, модель после чистки кэша собирается
+    заново и может не успеть."""
+    name = "Vision (лицо и текст на кадрах)"
+    python = paths["transcribe_python"]
+    install = f"uv pip install --python {python} pyobjc-framework-Vision"
+    if not Path(python).is_file():
+        install = _create_venv(paths)
+    with tempfile.TemporaryDirectory(prefix="doctor-") as tmp:
+        image = Path(tmp) / "blank.png"
+        image.write_bytes(_blank_png())
+        try:
+            vision.analyze(paths, [image], text=True)
+        except vision.VisionError as exc:
+            missing = not Path(python).is_file() or "ModuleNotFoundError" in str(exc)
+            hint = install if missing else (
+                f"перезапустите `harness doctor`; если отказ повторяется — {install} и проверьте "
+                "свободное место на диске"
+            )
+            return Check(name, "FAIL", str(exc), hint)
+    return Check(name, "OK", "отвечает")
+
+
+def _check_disk() -> Check:
+    """Место на диске — справочно: само по себе оно ничего не ломает и код выхода не меняет."""
+    free = vision.free_disk_gb()
+    detail = f"свободно {free:.1f} ГБ"
+    if free < vision.LOW_DISK_GB:
+        detail += (
+            f" — мало (меньше {vision.LOW_DISK_GB}): macOS чистит кэши, Vision может отказать"
+        )
+    return Check("место на диске", "INFO", detail)
+
+
 def _check_fonts() -> list[Check]:
     """Шрифты стилей: без файла шрифта стиль не собирается; `спокойный` берёт любой из своего набора."""
     return [
@@ -316,6 +382,7 @@ def run_checks(paths: dict[str, Any]) -> list[Check]:
         checks.append(Check("ffmpeg-skill", "OK", f"версия {have}"))
 
     checks += _check_transcribe(paths)
+    checks += [_check_vision(paths), _check_disk()]
 
     node = _node_version()
     if node is None:

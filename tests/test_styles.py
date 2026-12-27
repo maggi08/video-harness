@@ -421,7 +421,7 @@ def _laid(title_top: float | None) -> tuple:
     ],
 )
 def test_the_header_steps_down_to_the_bar_and_only_then_goes(lost_with, brow_top, shown, note):
-    def short(header, laid):
+    def short(header, laid, bare):
         return {("субтитрам", 1)} if header and header["text"] in lost_with else set()
 
     head, _, notes = assemble.choose_header(
@@ -432,18 +432,50 @@ def test_the_header_steps_down_to_the_bar_and_only_then_goes(lost_with, brow_top
     assert (note is None and notes == []) or note in notes[0]
 
 
+# D18: титр из-за шапки не заезжает на лоб глубже и не мельчает
+@needs_media
+@pytest.mark.parametrize(
+    ("top", "why"), [(0.27, "заедет на лоб сильнее"), (0.31, "станет мельче")]
+)
+def test_the_header_goes_when_it_pushes_the_title_onto_the_forehead_or_shrinks_it(
+    tmp_path, monkeypatch, top, why
+):
+    _fake_render(monkeypatch)
+    cut_dir = _cut_dir(tmp_path, words=WORDS)
+    faces = _seen((0, (top, 0.8)))
+    hook = "хук: Қазақша әріптерді тексереміз бүгін\n"
+    res = _build(tmp_path / "r", cut_dir, monkeypatch, faces, _head("терминальный", "название: Тема\n" + hook))
+    # тот же шрифт без шапки: с ним титр и сравнивается
+    bare = dataclasses.replace(styles.TERMINAL, header=False)
+    monkeypatch.setitem(styles.BY_NAME, "терминальный", bare)
+    plain = _build(tmp_path / "plain", cut_dir, monkeypatch, faces, _head("терминальный", hook))
+    assert "header" not in res["doc"]["layers"]
+    assert "Шапка не показана" in res["report_text"] and why in res["report_text"]
+    assert res["doc"]["layers"]["title"] == plain["doc"]["layers"]["title"]
+
+
+# титр лба не касался и без шапки: «сильнее» отчёт не говорит
+@needs_media
+def test_the_header_note_says_deeper_only_when_the_title_was_on_the_forehead(tmp_path, monkeypatch):
+    _fake_render(monkeypatch)
+    cut_dir = _cut_dir(tmp_path, words=WORDS)
+    head = "название: Тема\nхук: Қазақша әріптерді тексереміз бүгін\n"
+    res = _build(tmp_path / "r", cut_dir, monkeypatch, _seen((0, (0.34, 0.8))), _head("терминальный", head))
+    assert "сильнее" not in res["report_text"] and "титру, титру" not in res["report_text"]
+
+
 @needs_media
 def test_only_the_bar_stays_when_the_row_takes_the_room_of_the_title(tmp_path, monkeypatch):
     _fake_render(monkeypatch)
     cut_dir = _cut_dir(tmp_path, words=WORDS)
-    res = _build(tmp_path / "r", cut_dir, monkeypatch, _seen((0, (0.36, 0.8))),
+    res = _build(tmp_path / "r", cut_dir, monkeypatch, _seen((0, (0.38, 0.8))),
                  _head("терминальный", "название: Тема\nхук: Қазақша әріптерді тексереміз бүгін\n"))  # fmt: skip
     head = res["doc"]["layers"]["header"]
     assert (head["text"], head["height"]) == ("", 0)
     assert "оставлена только полоса прогресса" in res["report_text"]
     assert "отнимает место титру (ляжет на волосы)" in res["report_text"]
     # титр не на волосах: с одной полосой место то же, что без шапки
-    face = _face((0.36, 0.8))
+    face = _face((0.38, 0.8))
     title = res["doc"]["layers"]["title"]
     box = assemble._hook_box(title, (head["box"][1] + placement.MARGIN_PX) / 1920, styles.TERMINAL)
     assert placement.fits(box, [placement.closed_area(face, float(TOL["face"]["headroom"]))])

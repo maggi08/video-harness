@@ -3,13 +3,16 @@
 Vision берётся из venv TranscribeTool (`config/paths.yaml: transcribe_python`, там pyobjc), новых
 зависимостей нет; код TranscribeTool не запускается. Считает `vision_worker.py` отдельным процессом:
 на macOS 27 вызов Vision иногда не возвращается, поэтому у каждой попытки есть таймаут, а попыток
-две. Кадры идут пачками, чтобы длинный ролик укладывался в таймаут. Все рамки — доли кадра от
-левого верхнего угла.
+две. Первой попытке вызова дано больше: после чистки системных кэшей (macOS делает это, когда на
+диске мало места) модель распознавания собирается заново около 26 с, под нагрузкой дольше, а
+оборванная сборка оставляет брошенные файлы кэша. Кадры идут пачками, чтобы длинный ролик
+укладывался в таймаут. Все рамки — доли кадра от левого верхнего угла.
 """
 
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -18,8 +21,13 @@ from typing import Any
 from harness import audio
 
 WORKER = Path(__file__).with_name("vision_worker.py")
-ATTEMPT_TIMEOUT_S = 30  # на одну попытку одной пачки
+FIRST_TIMEOUT_S = 120  # первая попытка первой пачки: с запасом на сборку модели
+ATTEMPT_TIMEOUT_S = 30  # на остальные попытки и пачки
 ATTEMPTS = 2
+# Свободного места меньше — в отказе Vision и в `doctor` об этом сказано. По журналу macOS система
+# чистит кэши при нехватке места: при 12 ГБ Vision отказывал, при 13 ГБ отвечал; сверху запас на то,
+# что пишет один прогон ролика
+LOW_DISK_GB = 15
 BATCH = 16
 EXTRACT_TIMEOUT_S = 600
 TAIL_FRAMES = 3  # звук чуть длиннее видео: на столько от конца кадра может не быть
@@ -29,8 +37,23 @@ class VisionError(RuntimeError):
     """Vision не ответил или кадры не достались: проверить лицо нечем."""
 
 
+def free_disk_gb() -> float:
+    """Свободно на томе домашней папки (там кэши macOS), ГБ."""
+    return shutil.disk_usage(Path.home()).free / 2**30
+
+
+def _disk_note() -> str:
+    free = free_disk_gb()
+    if free >= LOW_DISK_GB:
+        return ""
+    return (
+        f"; на диске свободно {free:.1f} ГБ (меньше {LOW_DISK_GB}): в такой тесноте macOS чистит "
+        "кэши, в том числе модель распознавания — освободите место"
+    )
+
+
 def _attempt(
-    paths: dict[str, Any], images: list[str], text: bool, words: bool
+    paths: dict[str, Any], images: list[str], text: bool, words: bool, timeout: float
 ) -> list[dict[str, Any]]:
     flags = [*(["--text"] if text else []), *(["--words"] if words else [])]
     cmd = [paths["transcribe_python"], "-I", str(WORKER), *flags]
@@ -40,11 +63,11 @@ def _attempt(
             input=json.dumps(images),
             capture_output=True,
             text=True,
-            timeout=ATTEMPT_TIMEOUT_S,
+            timeout=timeout,
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
-        raise VisionError(f"Vision не ответил за {ATTEMPT_TIMEOUT_S} с") from exc
+        raise VisionError(f"Vision не ответил за {timeout:g} с") from exc
     except OSError as exc:
         raise VisionError(f"Vision не запустился: {exc}") from exc
     if proc.returncode != 0:
@@ -69,12 +92,13 @@ def analyze(
     names = [str(p) for p in images]
     for at in range(0, len(names), BATCH):
         for attempt in range(1, ATTEMPTS + 1):
+            limit = FIRST_TIMEOUT_S if at == 0 and attempt == 1 else ATTEMPT_TIMEOUT_S
             try:
-                out += _attempt(paths, names[at : at + BATCH], text, words)
+                out += _attempt(paths, names[at : at + BATCH], text, words, limit)
                 break
             except VisionError as exc:
                 if attempt == ATTEMPTS:
-                    raise VisionError(f"{exc} (попыток {ATTEMPTS})") from exc
+                    raise VisionError(f"{exc} (попыток {ATTEMPTS}){_disk_note()}") from exc
     return out
 
 

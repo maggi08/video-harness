@@ -266,6 +266,7 @@ def _assemble(
     request_text: str = "язык: ru\n",
     size: str = "1080x1920",
     render=None,
+    cutlist: dict | None = None,
 ) -> dict:
     tmp_path.mkdir(exist_ok=True)
     subprocess.run(
@@ -277,7 +278,7 @@ def _assemble(
         json.dumps({"language": "ru", "full": True, "words": WORDS}), encoding="utf-8"
     )
     (tmp_path / "cutlist.json").write_text(
-        json.dumps({"keep_frames": [[0, 105], [105, 180]]}), encoding="utf-8"
+        json.dumps(cutlist or {"keep_frames": [[0, 105], [105, 180]]}), encoding="utf-8"
     )
     (tmp_path / "request.md").write_text(request_text, encoding="utf-8")
 
@@ -536,8 +537,9 @@ def _fake_python(tmp_path: Path, body: str) -> tuple[dict, Path]:
     ("body", "why"), [("exec sleep 30", "не ответил за 1 с"), ("echo boom >&2; exit 3", "boom")]
 )
 def test_ac_2_4_vision_is_tried_twice_and_each_attempt_is_bounded(tmp_path, monkeypatch, body, why):
-    assert vision.ATTEMPT_TIMEOUT_S <= 30
+    assert vision.ATTEMPT_TIMEOUT_S <= 30 < vision.FIRST_TIMEOUT_S <= 180
     monkeypatch.setattr(vision, "ATTEMPT_TIMEOUT_S", 1)
+    monkeypatch.setattr(vision, "FIRST_TIMEOUT_S", 1)
     paths, log = _fake_python(tmp_path, body)
     started = time.monotonic()
     with pytest.raises(vision.VisionError, match=why):

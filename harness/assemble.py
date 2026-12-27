@@ -21,6 +21,7 @@ from harness import (
     audio,
     cards,
     config,
+    cut,
     ffskill,
     inserts,
     measure,
@@ -39,6 +40,7 @@ from harness.styles import CALM, Style
 from harness.text import code_span
 
 PAUSE_BREAK_S = 0.3  # D6: группа рвётся на паузе дольше этого или на знаке конца фразы
+MIN_WORD_S = 0.15  # короче слово не произнести: по этому видно, по какую сторону стыка оно сказано
 MAX_WORDS = 4
 HOOK_MAX_WORDS = 5  # авто-хук: дольше за 3 с не прочитать
 HOOK_SAMPLE_STEP = 3  # пока висит титр, лицо замеряется чаще: между замерами он не заезжает на голову
@@ -215,6 +217,29 @@ def starts_phrase(prev: dict[str, Any] | None, word: dict[str, Any]) -> bool:
     )
 
 
+def split_at_breaks(
+    words: list[dict[str, Any]], fps: int, breaks: list[tuple[float, float]] | tuple[tuple[float, float], ...]
+) -> tuple[list[dict[str, Any]], set[int]]:
+    """(слова, номера тех, что идут первыми после стыка из `breaks`).
+
+    Слово, которое кончается позже стыка, сказано после него — если до паузы на него не осталось
+    `MIN_WORD_S` речи: Whisper тянет начало слова назад на паузу. Такое начало сдвигается на стык,
+    до него слово ещё не звучало. Начавшееся раньше — это слово перед паузой с растянутым концом."""
+    words, after = list(words), set()
+    for at, speech_end in breaks:
+        n = next(
+            (i for i, w in enumerate(words)
+             if w["end"] > at + 1 / fps and w["start"] > speech_end - MIN_WORD_S),
+            None,
+        )  # fmt: skip
+        if n is None:
+            continue
+        after.add(n)
+        if words[n]["start"] < at:
+            words[n] = {**words[n], "start": at}
+    return words, after
+
+
 def layout_groups(
     words: list[dict[str, Any]],
     fps: int,
@@ -223,6 +248,7 @@ def layout_groups(
     notes: list[str] | None = None,
     zone_bottom: float = 0.75,
     style: Style = CALM,
+    breaks: list[tuple[float, float]] | tuple[tuple[float, float], ...] = (),
 ) -> list[dict[str, Any]]:
     """Группы по 1–4 слова: `{"startFrame", "endFrame", "fontSize", "bottomPx", "words": [{"text", "startFrame"}]}`.
 
@@ -230,10 +256,14 @@ def layout_groups(
     каждое слово держится хотя бы кадр: если слов больше, чем кадров, начала сжимаются к концу
     группы, а следующая группа начинается не раньше конца предыдущей. Кегль группы — по высоте
     `max_height` (`fit_text`); что не влезло, пишется в `notes`.
+
+    `breaks` — стыки нарезки, где фраза кончилась (`cut.pause_breaks`): группа через такой стык не
+    идёт (какое слово первое после него — `split_at_breaks`).
     """
+    words, after = split_at_breaks(words, fps, breaks)
     segments: list[list[dict[str, Any]]] = []
-    for w in words:
-        if starts_phrase(segments[-1][-1] if segments else None, w):
+    for n, w in enumerate(words):
+        if n in after or starts_phrase(segments[-1][-1] if segments else None, w):
             segments.append([])
         segments[-1].append(w)
     chunks: list[tuple[list[dict[str, Any]], bool]] = []  # (слова, за группой пауза или конец)
@@ -248,7 +278,10 @@ def layout_groups(
         nxt = chunks[idx + 1][0][0] if idx + 1 < len(chunks) else None
         if nxt is not None and not last_of_segment:
             end = round(nxt["start"] * fps)  # внутри фразы подпись не гаснет между группами
-        elif nxt is not None and nxt["start"] - chunk[-1]["end"] <= PAUSE_BREAK_S:
+        elif nxt is not None and (
+            nxt["start"] - chunk[-1]["end"] <= PAUSE_BREAK_S
+            or round(nxt["start"] * fps) - end <= round(PAUSE_BREAK_S * fps)
+        ):
             end = round(nxt["start"] * fps)  # фраза кончилась без паузы: сразу следующая
         end = min(max(end, start + len(chunk)), total_frames)
         frames = [max(round(w["start"] * fps), start) for w in chunk]
@@ -300,12 +333,16 @@ def one_line_chunks(seg: list[dict[str, Any]], style: Style = CALM) -> list[list
     return [[w] for w in seg]
 
 
-def first_phrase(words: list[dict[str, Any]]) -> list[str]:
-    """D9: первая фраза — до знака конца фразы или паузы дольше 0,3 с."""
+def first_phrase(
+    words: list[dict[str, Any]], breaks: list[tuple[float, float]] | tuple = (), fps: int = 30
+) -> list[str]:
+    """D9: первая фраза — до знака конца фразы, паузы дольше 0,3 с или стыка из `breaks`
+    (`split_at_breaks`)."""
+    words, after = split_at_breaks(words, fps, breaks)
     phrase: list[str] = []
     prev = None
-    for w in words:
-        if prev is not None and w["start"] - prev["end"] > PAUSE_BREAK_S:
+    for n, w in enumerate(words):
+        if prev is not None and (n in after or w["start"] - prev["end"] > PAUSE_BREAK_S):
             break
         phrase.append(w["w"])
         prev = w
@@ -314,17 +351,36 @@ def first_phrase(words: list[dict[str, Any]]) -> list[str]:
     return phrase
 
 
-def auto_hook(words: list[dict[str, Any]]) -> str | None:
+def phrase_breaks(cut_dir: Path) -> list[tuple[float, float]]:
+    """Стыки нарезки из `cut_dir`, где рвётся фраза. Папка без `cutlist.json` — ни одного."""
+    path = cut_dir / "cutlist.json"
+    if not path.is_file():
+        return []
+    try:
+        return cut.pause_breaks(json.loads(path.read_text(encoding="utf-8")), PAUSE_BREAK_S)
+    except (OSError, ValueError, cut.CutError) as exc:
+        raise AssembleError(f"cutlist.json не прочитался: {exc}") from exc
+
+
+def auto_hook(
+    words: list[dict[str, Any]], breaks: list[tuple[float, float]] | tuple = (), fps: int = 30
+) -> str | None:
     """Начало первой фразы, не длиннее `HOOK_MAX_WORDS` слов."""
-    text = " ".join(first_phrase(words)[:HOOK_MAX_WORDS]).rstrip(" ,;:.")
+    text = " ".join(first_phrase(words, breaks, fps)[:HOOK_MAX_WORDS]).rstrip(" ,;:.")
     return text or None
 
 
-def hook_note(own: str | None, words: list[dict[str, Any]], shown: str | None = None) -> str | None:
+def hook_note(
+    own: str | None,
+    words: list[dict[str, Any]],
+    shown: str | None = None,
+    breaks: list[tuple[float, float]] | tuple = (),
+    fps: int = 30,
+) -> str | None:
     """Строка отчёта о длине хука: авто обрезал фразу или владелец задал длинный текст. `shown` —
     что вышло после `fit_text`: обрезанный текст «как задан» не называется."""
     if own is None:
-        if len(first_phrase(words)) > HOOK_MAX_WORDS:
+        if len(first_phrase(words, breaks, fps)) > HOOK_MAX_WORDS:
             return f"хук обрезан, задайте текст (первая фраза длиннее {HOOK_MAX_WORDS} слов)"
     elif len(own.split()) > HOOK_MAX_WORDS:
         fate = "показан как задан" if shown in (None, own) else "не помещается и показан обрезанным («…»)"
@@ -496,15 +552,16 @@ def over_inserts(
     plates: list[tuple[int, int]] | None = None,
     layer: list[dict[str, Any]] | None = None,
     style: Style = CALM,
+    fps: int = 30,
+    busy: list[tuple[int, int]] | None = None,
 ) -> list[dict[str, Any]]:
     """D10д: над вставкой (`spans`) головы не видно — там группы `groups` стоят внизу зоны, как
     разложены; вне вставок — как их поставил `place_captions` (`placed`). Пока на экране плашка
     (`plates`), субтитров нет (D10а). Группа, которую край режет, делится по этому кадру; слова
-    остаются в обеих частях. `layer` — вставки из файлов: по ним видно, где под подписью плашка
-    (`plate_captions`)."""
+    остаются в обеих частях. Показы, которые от этого мелькнули бы, убирает `settle`. `layer` —
+    вставки из файлов: по ним видно, где под подписью плашка (`plate_captions`). `busy` — отрезки,
+    где верх кадра занят: крупные цифры и титр."""
     plates = plates or []
-    if not spans and not plates:
-        return placed
     end = max((g["endFrame"] for g in groups), default=0)
     free = timeline.free_spans(sorted([*spans, *plates]), end)
 
@@ -512,33 +569,156 @@ def over_inserts(
         parts = [(max(item["startFrame"], a), min(item["endFrame"], b)) for a, b in windows]
         return [{**item, "startFrame": a, "endFrame": b} for a, b in parts if a < b]
 
-    def spot(piece: dict[str, Any]) -> tuple[Any, ...]:
-        backed = "plate" in plate_captions([piece], layer or [], style)[0]
-        return piece.get("place"), piece["bottomPx"], backed
-
-    out: list[dict[str, Any]] = []
+    pieces: list[dict[str, Any]] = []
+    whole: set[int] = set()  # группы, видимые на всём своём отрезке (по `id` списка слов)
     for group in groups:
         own = [p for g in placed if g["words"] is group["words"] for p in clip(g, free)]
         own += [{**p, "place": placement.BOTTOM} for p in clip(group, spans)]
-        pieces: list[dict[str, Any]] = []
-        for piece in sorted(own, key=lambda p: p["startFrame"]):
-            last = pieces[-1] if pieces else None
-            # по обе стороны края подпись стоит на одном месте: это один кусок, а не два
-            if last and last["endFrame"] == piece["startFrame"] and spot(last) == spot(piece):
-                pieces[-1] = {**last, "endFrame": piece["endFrame"]}
+        if sum(p["endFrame"] - p["startFrame"] for p in own) == group["endFrame"] - group["startFrame"]:
+            whole.add(id(group["words"]))
+        pieces += own
+    pieces.sort(key=lambda p: p["startFrame"])
+    # вставки без цифр и титра: только там `settle` волен выбирать место
+    unused = timeline.free_spans(sorted(busy or []), end)
+    bare = [(max(a, c), min(b, d)) for a, b in spans for c, d in unused if max(a, c) < min(b, d)]
+    pieces = settle(pieces, whole, bare, plates, round(PAUSE_BREAK_S * fps))
+
+    def spot(piece: dict[str, Any]) -> tuple[Any, ...]:
+        return *position(piece), "plate" in plate_captions([piece], layer or [], style)[0]
+
+    # по обе стороны края подпись стоит на одном месте: это один кусок, а не два. Иная подложка
+    # (начался скриншот) — отдельный кусок: она появляется вместе со скриншотом, а не раньше
+    out: list[dict[str, Any]] = []
+    for piece in pieces:
+        last = out[-1] if out else None
+        if last and joined(last, piece) and spot(last) == spot(piece):
+            out[-1] = {**last, "endFrame": piece["endFrame"]}
+        else:
+            out.append(piece)
+    # группа, начавшаяся раньше своего первого слова, подсвечивает его с самого начала
+    words: dict[int, list[dict[str, Any]]] = {}
+    for piece in out:
+        first, *rest = own_words = piece["words"]
+        if id(own_words) not in words:
+            early = piece["startFrame"] < first["startFrame"]
+            moved = [{**first, "startFrame": piece["startFrame"]}, *rest]
+            words[id(own_words)] = moved if early else own_words
+    return [{**p, "words": words[id(p["words"])]} for p in out]
+
+
+def position(piece: dict[str, Any]) -> tuple[str | None, float]:
+    """Где стоит подпись: имя места и отступ снизу."""
+    return piece.get("place"), piece["bottomPx"]
+
+
+def joined(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """Куски одной группы встык."""
+    return a["words"] is b["words"] and a["endFrame"] == b["startFrame"]
+
+
+def settle(
+    pieces: list[dict[str, Any]],
+    whole: set[int],
+    bare: list[tuple[int, int]],
+    plates: list[tuple[int, int]],
+    longest_gap: int,
+) -> list[dict[str, Any]]:
+    """Убирает мелькания: показы (куски одной группы встык на одном месте) короче
+    `MIN_PIECE_FRAMES`. Главное — лицо, цифра и титр открыты: вне `bare` (вставки без крупных цифр
+    и без отрезка титра) подпись стоит только на том месте, что выбрано для этих кадров; «под
+    вставкой» ниже — это кадры из `bare`. Самый длинный показ группы из `whole` остаётся всегда —
+    иначе пропали бы слова. Для остальных, по порядку:
+
+    1. кадры под вставкой, рядом та же группа, а без них осталась бы дыра — они встают на её место;
+    2. соседняя группа забирает кадры: прошлая держится дольше, следующая начинается раньше —
+       если её место то же самое или кадры под вставкой;
+    3. показ убирается, если от этого не будет дыры не длиннее `longest_gap` кадров или рядом
+       плашка;
+    4. та же группа под вставкой переезжает на место этого показа;
+    5. иначе показ остаётся: короткий кусок лучше дыры и лучше текста на лице.
+    """
+
+    def under(run: list[dict[str, Any]]) -> bool:
+        a, b = run[0]["startFrame"], run[-1]["endFrame"]
+        return all(timeline.covered(bare, n) for n in range(a, b))
+
+    def length(run: list[dict[str, Any]]) -> int:
+        return run[-1]["endFrame"] - run[0]["startFrame"]
+
+    def moved(run: list[dict[str, Any]], to: dict[str, Any]) -> list[dict[str, Any]]:
+        where, bottom = position(to)
+        return [{**p, "place": where, "bottomPx": bottom} for p in run]
+
+    def taken(run: list[dict[str, Any]], by: dict[str, Any]) -> list[dict[str, Any]]:
+        return [{**by, "startFrame": run[0]["startFrame"], "endFrame": run[-1]["endFrame"]}]
+
+    Runs = list[list[dict[str, Any]]]
+
+    def sides(runs: Runs, n: int) -> tuple[list[dict[str, Any]] | None, list[dict[str, Any]] | None]:
+        """Показы встык слева и справа."""
+        run = runs[n]
+        left = runs[n - 1] if n and runs[n - 1][-1]["endFrame"] == run[0]["startFrame"] else None
+        right = runs[n + 1] if n + 1 < len(runs) else None
+        if right is not None and right[0]["startFrame"] != run[-1]["endFrame"]:
+            right = None
+        return left, right
+
+    def first_choice(runs: Runs, n: int) -> list[dict[str, Any]] | None:
+        run = runs[n]
+        words = run[0]["words"]
+        left, right = sides(runs, n)
+        a, b = run[0]["startFrame"], run[-1]["endFrame"]
+        # можно ли показ просто убрать: дыры от этого не будет или рядом плашка
+        droppable = (
+            n == 0
+            or n + 1 == len(runs)
+            or any(a == end or b == start for start, end in plates)
+            or runs[n + 1][0]["startFrame"] - runs[n - 1][-1]["endFrame"] > longest_gap
+        )
+        for side, edge in ((left, -1), (right, 0)):
+            if side and side[edge]["words"] is words and under(run) and not droppable:
+                return moved(run, side[edge])  # правило 1
+        for side, edge in ((left, -1), (right, 0)):
+            fits = side and (under(run) or position(side[edge])[0] == position(run[0])[0])
+            if fits and side[edge]["words"] is not words:
+                return taken(run, side[edge])  # правило 2
+        return [] if droppable else None  # правило 3
+
+    def last_choice(runs: Runs, n: int) -> list[dict[str, Any]] | None:
+        run = runs[n]
+        left, right = sides(runs, n)
+        for side, at, edge in ((left, n - 1, -1), (right, n + 1, 0)):
+            if side and side[edge]["words"] is run[0]["words"] and under(side):
+                runs[at] = moved(side, run[0])  # правило 4
+                return run
+        return None  # правило 5
+
+    while True:
+        runs: Runs = []
+        for piece in pieces:
+            last = runs[-1][-1] if runs else None
+            if last and joined(last, piece) and position(last) == position(piece):
+                runs[-1].append(piece)
             else:
-                pieces.append(piece)
-        # D10д: край отрезает от группы кусок в несколько кадров — он мелькнул бы. Самый длинный
-        # остаётся, кроме обрезка у плашки: там субтитров всё равно нет
-        hidden = any(group["startFrame"] < b and group["endFrame"] > a for a, b in plates)
-        if len(pieces) > 1 or hidden:
-            longest = None if hidden else max(pieces, key=lambda p: p["endFrame"] - p["startFrame"])
-            pieces = [
-                p for p in pieces
-                if p["endFrame"] - p["startFrame"] >= MIN_PIECE_FRAMES or p is longest
-            ]  # fmt: skip
-        out += pieces
-    return sorted(out, key=lambda g: g["startFrame"])
+                runs.append([piece])
+        longest: dict[int, int] = {}
+        for n, run in enumerate(runs):
+            key = id(run[0]["words"])
+            if key in whole and (key not in longest or length(run) > length(runs[longest[key]])):
+                longest[key] = n
+        short = [
+            n for n, run in enumerate(runs)
+            if length(run) < MIN_PIECE_FRAMES and n not in longest.values()
+        ]  # fmt: skip
+        # каждая замена уменьшает число показов, поэтому цикл конечен
+        for choose in (first_choice, last_choice):
+            found = next(((n, new) for n in short if (new := choose(runs, n)) is not None), None)
+            if found:
+                break
+        else:
+            return pieces
+        runs[found[0]] = found[1]
+        pieces = [p for run in runs for p in run]
 
 
 def places_under_inserts(
@@ -670,9 +850,26 @@ def plan_zooms(
         total, points, [*cuts, *ends], faces, places, float(tolerances["face"]["headroom"]),
         float(limits["max_scale"]), float(limits["min_scale_step"]), crowded, plates,
     )  # fmt: skip
-    changes = [f"{b['startFrame'] / fps:.2f} с → {b['scale']:g}" for a, b in itertools.pairwise(shots)
-               if a["scale"] != b["scale"]]  # fmt: skip
+    # вставка на весь экран закрывает голову: крупность видна только в кадрах вне `spans`
+    visible = []
+    for shot in shots:
+        at = shot["startFrame"]
+        for a, b in sorted(spans or []):
+            if a <= at < b:
+                at = b
+        if at < shot["endFrame"]:
+            visible.append((at, shot["scale"]))
+    changes = [f"{at / fps:.2f} с → {scale:g}" for (_, was), (at, scale) in itertools.pairwise(visible)
+               if was != scale]  # fmt: skip
     notes = [f"Крупность: смен {len(changes)}: {', '.join(changes) or 'нет'}"]
+    hidden = [
+        f"{b['startFrame'] / fps:.2f} с → {b['scale']:g}"
+        for a, b in itertools.pairwise(shots)
+        if a["scale"] != b["scale"]
+        and any(x <= b["startFrame"] and b["endFrame"] <= y for x, y in spans or [])
+    ]
+    if hidden:
+        notes.append(f"Крупность: под вставкой не видно: {', '.join(hidden)}")
     if not any(f["face"] for f in faces):
         notes.append("Крупность: лица не видно, наезд к середине верхней части кадра")
     reasons = (
@@ -1129,6 +1326,14 @@ def layout_notes(res: dict[str, Any]) -> list[str]:
     ]
 
 
+def _lost_names(names: set[str]) -> str:
+    """«титру» называется один раз: уточнения в скобках собираются вместе."""
+    why = sorted(n.removeprefix("титру (").removesuffix(")") for n in names if n.startswith("титру ("))
+    if why:
+        names = {n for n in names if not n.startswith("титру")} | {f"титру ({', '.join(why)})"}
+    return ", ".join(sorted(names))
+
+
 def choose_header(
     title: str | None,
     zone_top: float,
@@ -1139,20 +1344,21 @@ def choose_header(
 ) -> tuple[dict[str, Any] | None, tuple[Any, ...], list[str]]:
     """(шапка или None, раскладка под ней, строки отчёта). Ступени: строка названия с полосой, одна
     полоса, ничего — берётся первая, что не ложится на лоб (`brow`) и ничего не отнимает у текста
-    против раскладки без шапки (`lay_out(None)`, `short_of_room`). `zone_top` — px."""
+    против раскладки без шапки (`lay_out(None)`, `short_of_room(шапка, раскладка, раскладка без
+    неё)`). `zone_top` — px."""
     full, cut_note = cards.header_layout(title, zone_top, style)
     bare = lay_out(None)
-    without = short_of_room(None, bare)
+    without = short_of_room(None, bare, bare)
     tiers = [full, *([cards.header_layout(None, zone_top, style)[0]] if full["text"] else [])]
     refused: list[str] = []
     for head in tiers:
         laid = lay_out(head)
-        lost = short_of_room(head, laid) - without
+        lost = short_of_room(head, laid, bare) - without
         row = "строка названия" if head["text"] else "полоса прогресса"
         if not placement.fits((head["box"][0], head["box"][1]), brow):
             refused.append(f"{row} легла бы на лицо")
         elif lost:
-            what = ", ".join(sorted({what for what, _ in lost}))
+            what = _lost_names({what for what, _ in lost})
             refused.append(f"{row} отнимает место {what}")
         elif not refused:
             return head, laid, [f"Шапка: {cut_note}"] if cut_note else []
@@ -1262,8 +1468,9 @@ def run_assemble(
     words = caption_words(req, doc, similarity)
     box = BOX_SHARE * (zone["bottom"] - zone["top"]) * FRAME_H
     notes: list[str] = []
-    groups = layout_groups(words, fps, total, box, notes, zone["bottom"], style)
-    hook_text = req.hook if req.hook is not None else auto_hook(spoken)
+    breaks = phrase_breaks(cut_dir)
+    groups = layout_groups(words, fps, total, box, notes, zone["bottom"], style, breaks)
+    hook_text = req.hook if req.hook is not None else auto_hook(spoken, breaks, fps)
     hook = None
     if hook_text:
         size, hook_text, note = fit_text(hook_text, style.hook_size, box, style)
@@ -1367,10 +1574,14 @@ def run_assemble(
             return title, fit, placed_groups, places, hidden
 
         def short_of_room(
-            seen: list[dict[str, Any]], header: dict[str, Any] | None, laid: tuple[Any, ...]
+            seen: list[dict[str, Any]],
+            header: dict[str, Any] | None,
+            laid: tuple[Any, ...],
+            bare: tuple[Any, ...],
         ) -> set[tuple[str, Any]]:
             """Что при такой раскладке не поместилось мимо лица: кадры субтитров (на лице или
-            скрыты), титр, плашки (по строкам отчёта о них)."""
+            скрыты), титр, плашки (по строкам отчёта о них). `bare` — раскладка без шапки: против
+            неё считается, что титр стал мельче или заехал на лоб глубже."""
             title, _, _, places, hidden = laid
             visible = [f for f in seen if not timeline.covered(spans, f["frame"])]
             off = [*((p.start, p.end) for p in places if p.covers), *hidden]
@@ -1390,9 +1601,16 @@ def run_assemble(
                     for a in placement.closed_areas(f, headroom)
                 ]  # fmt: skip
                 box = _hook_box(title, area["top"], style)
+                plain = bare[0]
                 if not placement.fits(box, brow):
                     out.add(("титру", 0))
-                # мельче — не потеря, а на волосах вместо свободного места над ними — потеря
+                    # на лбу он и без шапки: шапка не вправе опускать его ещё ниже
+                    bare_box = _hook_box(plain, zone["top"], style)
+                    if header and not placement.fits(bare_box, brow) and box[1] > bare_box[1]:
+                        out.add(("титру (заедет на лоб сильнее)", 0))
+                if title["fontSize"] < plain["fontSize"]:
+                    out.add(("титру (станет мельче)", 0))
+                # на волосах вместо свободного места над ними — тоже потеря
                 if not placement.fits(box, hair):
                     out.add(("титру (ляжет на волосы)", 0))
             _, plate_notes = card_layer(
@@ -1425,7 +1643,7 @@ def run_assemble(
             head, laid, style_notes = choose_header(
                 req.title, zone["top"] * FRAME_H, style, brow,
                 lambda header: lay_out(seen, header),
-                lambda header, found: short_of_room(seen, header, found),
+                lambda header, found, plain: short_of_room(seen, header, found, plain),
             )  # fmt: skip
         area = zone_of(head)
         hook, fit, placed_groups, places, hidden = laid
@@ -1437,7 +1655,10 @@ def run_assemble(
         )  # fmt: skip
         insert_notes += made
         notes += fit
-        shown = over_inserts(groups, placed_groups, spans, plates, insert_layer, style)
+        # крупная цифра и титр занимают верх: подпись туда не переносится и не растягивается
+        busy = [(p.start, p.end) for p in planned if p.insert.kind == inserts.DIGIT]
+        busy += [(0, hook["endFrame"])] if hook else []
+        shown = over_inserts(groups, placed_groups, spans, plates, insert_layer, style, fps, busy)
         shown = plate_captions(shown, insert_layer, style)
         places, hidden = places_under_inserts(places, hidden, spans, total, plates)
         card_items, card_notes = card_layer(
@@ -1479,7 +1700,7 @@ def run_assemble(
             "insert_notes": insert_notes,
             "notes": notes,
             "place_notes": place_notes(status, reason, places, hidden, fps) if groups or hook else [],
-            "hook_note": hook_note(req.hook, spoken, hook_text) if hook else None,
+            "hook_note": hook_note(req.hook, spoken, hook_text, breaks, fps) if hook else None,
         }
         if draft_only:
             video = video_copy(video, work, work_root)
@@ -1568,6 +1789,7 @@ def run_assemble(
         "verified": verified,
         "mode": req.mode,
         "style": style.name,
+        "face_status": status,
         "lost": lost,
         "loudness_passes": passes,
         "leveled": leveled,

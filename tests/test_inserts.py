@@ -311,7 +311,11 @@ def test_captions_split_at_the_edges_and_stand_low_only_over_the_insert(tmp_path
     low = round(assemble.caption_bottom_px(84, 0.75), 1)
     groups = res["doc"]["layers"]["subtitles"]
     inside = [g for g in groups if g["startFrame"] < b and g["endFrame"] > a]
-    assert inside and all(a <= g["startFrame"] and g["endFrame"] <= b and g["bottomPx"] == low for g in inside)
+    # обрезок группы у начала вставки выброшен: подпись не гаснет, а держится на прежнем месте
+    held = [g for g in inside if g["startFrame"] < a]
+    assert all(g["endFrame"] - a <= round(assemble.PAUSE_BREAK_S * FPS) and g["bottomPx"] > low for g in held)
+    own = [g for g in inside if g not in held]
+    assert own and all(g["endFrame"] <= b and g["bottomPx"] == low for g in own)
     assert all(g["bottomPx"] > low for g in groups if g not in inside), "после вставки место прежнее"
     said = {w["text"] for g in groups for w in g["words"]}
     assert said == {w["text"] for g in plain["doc"]["layers"]["subtitles"] for w in g["words"]}

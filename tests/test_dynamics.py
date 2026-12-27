@@ -114,6 +114,8 @@ def test_ac_3_1_the_head_timeline_of_img_8388_equals_the_one_of_stage_2(tmp_path
         shutil.copyfile(public / props["videoSrc"], dest)
 
     monkeypatch.setattr(assemble, "render", copy)
+    # группы этапа 2 шли через склейки: разрыв на паузе стыка (этап 8) проверен отдельно в test_assemble
+    monkeypatch.setattr(assemble, "phrase_breaks", lambda cut_dir: [])
     faces = {f["frame"]: f for f in before["face"]["frames"]}
 
     def recorded(paths, video, numbers, work, *, text=False):
@@ -128,6 +130,28 @@ def test_ac_3_1_the_head_timeline_of_img_8388_equals_the_one_of_stage_2(tmp_path
     doc = json.loads(Path(res["timeline"]).read_text(encoding="utf-8"))
     assert doc["layers"] == before["layers"] and doc["places"] == before["places"]
     assert doc["clips"] == before["clips"] and doc["mode"] == before["mode"]
+
+
+def test_assemble_breaks_the_groups_on_a_cut_out_pause(tmp_path, monkeypatch):
+    """Стыки из `cutlist.json` доходят до раскладки: на кадре 105 стоит стык с вырезанной паузой."""
+    cutlist = {
+        "keep_frames": [[0, 105], [135, 210]],
+        "thresholds": {"pause_keep_s": 0.25},
+        "removals": [{"kind": "пауза", "start": 3.5, "end": 4.5}],
+    }
+    seen = _seen((0, (0.40, 0.70)))
+    plain = _assemble(tmp_path / "plain", monkeypatch, seen)["timeline_doc"]
+    cut = _assemble(tmp_path / "cut", monkeypatch, seen, cutlist=cutlist)["timeline_doc"]
+
+    def across(doc: dict) -> list[dict]:
+        """Группы, в которых есть слова по обе стороны кадра 105."""
+        return [
+            g for g in doc["layers"]["subtitles"]
+            if g["words"][0]["startFrame"] < 105 <= g["words"][-1]["startFrame"]
+        ]  # fmt: skip
+
+    assert across(plain), "без стыка группа идёт через кадр 105"
+    assert across(cut) == []
 
 
 # --- план крупности --------------------------------------------------------------------------------
@@ -441,3 +465,30 @@ def test_the_face_is_sampled_at_the_edges_of_every_shot(tmp_path, monkeypatch):
         assert {a, a + 1, a + 2, b - 3, b - 2, b - 1} <= set(asked)
     scale, tx, _ = zoom.transform_at(shots, 106)
     assert tx + scale * 0.97 * 1080 <= 1080
+
+
+# наезд, целиком закрытый вставкой на весь экран, зрителю не виден — отчёт не называет его сделанным
+@pytest.mark.parametrize(
+    ("scales", "told", "hidden"),
+    [
+        ((1.0, 1.12, 1.0), "Крупность: смен 0: нет", "2.47 с → 1.12"),
+        ((1.0, 1.12, 1.2), "Крупность: смен 1: 4.53 с → 1.2", "2.47 с → 1.12"),
+    ],
+)
+def test_a_zoom_wholly_under_an_insert_is_not_told_as_done(monkeypatch, scales, told, hidden):
+    edges = (0, 74, 136, 185)
+    shots = [{"startFrame": a, "endFrame": b, "scale": s}
+             for (a, b), s in zip(itertools.pairwise(edges), scales, strict=True)]  # fmt: skip
+    monkeypatch.setattr(zoom, "plan", lambda *a, **k: (shots, []))
+    _, notes = assemble.plan_zooms(TOL, FPS, 185, [(0, 185)], [], [], [], [(74, 136)])
+    assert notes[0] == told
+    assert f"Крупность: под вставкой не видно: {hidden}" in notes
+
+
+def test_a_zoom_partly_under_an_insert_is_told_at_the_frame_it_shows(monkeypatch):
+    shots = [{"startFrame": 0, "endFrame": 74, "scale": 1.0},
+             {"startFrame": 74, "endFrame": 185, "scale": 1.12}]  # fmt: skip
+    monkeypatch.setattr(zoom, "plan", lambda *a, **k: (shots, []))
+    _, notes = assemble.plan_zooms(TOL, FPS, 185, [(0, 185)], [], [], [], [(74, 136)])
+    assert notes[:1] == ["Крупность: смен 1: 4.53 с → 1.12"]
+    assert not any("под вставкой" in n for n in notes)

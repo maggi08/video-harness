@@ -45,17 +45,75 @@ _NUMBER_RE = re.compile(
 )
 # диапазон: тире или «…» и второе число сразу за первым («10-15», «10% – 15%», «$5 - $10», «−10…−5»).
 # Между ними может стоять единица первого числа — слово («5 мин», «10k», «10 °C», «5 000 тг»,
-# «5 млн тг») и валюта или процент; то же слово после второго числа входит в диапазон
+# «5 млн тг») и валюта или процент. Диапазон — пара с одной и той же единицей или без неё
+# (`_range_end`): «10 000 шагов — 5 км» им не считается
 _RANGE_RE = re.compile(
     r"(?:\s*(?P<unit>(?:°\s*)?[^\W\d_]+\.?(?:\s+[^\W\d_]+\.?)?|°))?(?:\s*[$₸€£¥₽%‰])?"
     r"\s*(?:[-−–—]|…|\.\.\.)\s*(?:[$₸€£¥₽+−-]\s*)?"
     rf"(?:{_NUMBER_RE.pattern})"
-    r"(?:\s*(?P=unit)(?![^\W\d_]))?"
 )
+_UNIT_WORD_RE = re.compile(r"\s*((?:°\s*)?[^\W\d_]+\.?|°)")
+# единицы, формы которых правилом `_stem` не свести: разные корни и «о» внутри основы
+_FORMS = {
+    form: forms[0]
+    for forms in (
+        ("день", "дня", "дней", "дню", "дни"),
+        ("год", "года", "лет", "году", "годы", "годов"),
+        ("место", "места", "мест", "месту"),
+        ("слово", "слова", "слов", "слову"),
+        ("ребенок", "ребёнок", "ребенка", "ребёнка", "дети", "детей"),
+        ("человек", "человека", "человеку", "люди", "людей"),
+        # сокращения: пары, а не «начало слова» — «м» не минута, а «час» не «часть»
+        ("минут", "мин"),
+        ("секунд", "сек"),
+        ("час", "ч"),
+        ("тысяч", "тыс"),
+        ("месяц", "мес"),
+        ("статья", "статьи", "статей", "статье", "статью"),
+        ("семья", "семьи", "семей", "семье", "семью"),
+        ("письмо", "письма", "писем", "письму"),
+        ("foot", "feet"),
+    )
+    for form in forms
+}
+# русские окончания остальных единиц: «час» и «часа»
+_ENDINGS = ("ами", "ей", "ов", "ев", "ам", "ах", "а", "я", "ы", "и", "у", "ю", "ь", "е", "о")
+# беглая гласная перед последней согласной: «окон» и «окна», «чашек» и «чашки»
+_FLEETING_RE = re.compile(r"[оеё](?=[^аеёиоуыэюяйь]$)")
 
 
 class CardError(ValueError):
     pass
+
+
+def _stem(word: str) -> str:
+    """Единица без регистра, точки, пробела после «°», падежного или множественного окончания и
+    беглой гласной."""
+    word = re.sub(r"\s+", "", word.lower()).rstrip(".")
+    if word in _FORMS:
+        return _FORMS[word]
+    if word.isascii():  # «box» и «boxes», «minute» и «minutes», «city» и «cities»
+        if len(word) <= 2:
+            return word
+        return re.sub(r"y$", "i", word.removesuffix("s").removesuffix("e"))
+    word = next((word[: -len(x)] for x in _ENDINGS if word.endswith(x) and len(word) - len(x) >= 2), word)
+    return _FLEETING_RE.sub("", word).replace("й", "")  # «копейка» и «копеек»
+
+
+def _range_end(value: str, tail: re.Match[str]) -> int | None:
+    """Где кончается диапазон, начатый `tail`, или None — это не диапазон. Если у первого числа
+    единица словом, за вторым стоит она же или букв дальше нет («5 мин - 10 мин», «5 мин - 10»)."""
+    end = tail.end()
+    if not (unit := tail["unit"]):
+        return end
+    for word in re.sub(r"°\s+", "°", unit).split():
+        found = _UNIT_WORD_RE.match(value, end)
+        if not found or _stem(found[1]) != _stem(word):
+            break
+        end = found.end()
+    else:
+        return end
+    return None if any(c.isalpha() for c in value[end:]) else end
 
 
 def text_width(text: str, size: float, style: Style = CALM) -> float:
@@ -142,9 +200,8 @@ def parse_value(value: str) -> Value:
     m = _NUMBER_RE.search(value)
     if m is None:
         raise CardError("в поле «значение» нет числа")
-    if tail := _RANGE_RE.match(value, m.end()):
-        whole = value[m.start() : tail.end()]
-        return Value(value[: m.start()], whole, value[tail.end() :], False, 0, 0, "", "", False)
+    if (tail := _RANGE_RE.match(value, m.end())) and (end := _range_end(value, tail)) is not None:
+        return Value(value[: m.start()], value[m.start() : end], value[end:], False, 0, 0, "", "", False)
     group = m.group("space") or m.group("mark") or ""
     frac = m.group("frac") or ""
     digits = re.sub(r"[^0-9]", "", m.group("int")) + frac
@@ -196,10 +253,14 @@ def digit_fit(
         return min(int(NUMBER_SIZE * scale), math.floor(DIGIT_WIDTH / around))
 
     size = number_size()
-    # длинный диапазон с единицей у обоих чисел: вторая единица уходит строкой вниз, а не в отказ
-    tail = None if v.counted or unit else re.search(r"\s+([^\W\d_]+\.?)$", number)
-    if tail and size < smallest * scale:
-        number, unit = number[: tail.start()], tail[1]
+    # длинный диапазон с единицей у обоих чисел: вторая единица («тг», «млн тг») уходит строкой вниз,
+    # а не в отказ
+    while (
+        not v.counted
+        and size < smallest * scale
+        and (tail := re.search(r"\s+([^\W\d_]+\.?)$", number))
+    ):
+        number, unit = number[: tail.start()], f"{tail[1]} {unit}".strip()
         size = number_size()
     unit_size = 0
     if unit:

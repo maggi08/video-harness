@@ -26,6 +26,9 @@ export type Theme = {
   textTransform?: "uppercase";
   /** Есть — субтитры и титр всегда на плашке этого цвета. */
   captionBox?: TextBox;
+  /** Кант и тень плашки субтитров поверх скриншота: белая плашка сливается с белой страницей.
+   * Кант — внутри поля плашки, шире она не становится. */
+  captionBoxEdge?: { color: string; width: number; shadow: string };
   hookBox?: TextBox;
   /** Цвет текста титра, если он не как у субтитров. */
   hookText?: string;
@@ -123,6 +126,11 @@ export const THEMES = {
       padTopEm: 0.16,
       padBottomEm: 0,
       radius: 4,
+    },
+    captionBoxEdge: {
+      color: "rgba(0,0,0,0.45)",
+      width: 3,
+      shadow: "0 6px 18px rgba(0,0,0,0.35)",
     },
     hookBox: {
       color: "#D7141A",

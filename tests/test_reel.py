@@ -735,3 +735,17 @@ def test_final_mp4_gets_ordinary_permissions_like_draft_mp4(tmp_path, monkeypatc
         os.umask(old)
     assert res["code"] == 0, res["lines"]
     assert (v1 / "final.mp4").stat().st_mode & 0o777 == 0o644
+
+
+# Vision ответил, но лица нет: приёмка может быть PASS, отчёт обязан сказать, что не проверено
+@pytest.mark.parametrize(("status", "told"), [("none", True), ("ok", False)])
+def test_report_says_unchecked_when_no_face_was_found(status, told):
+    req = request.parse("язык: ru\n")
+    rep = {"passed": True, "reference": None, "rows": [], "notes": []}
+    asm = {"width": 1080, "height": 1920, "fps": 30.0, "duration_s": 5.0, "subtitles_mode": "generate",
+           "caption_words": 3, "hook": None, "music": None, "face_status": status,
+           "loudness": {"lufs": -14.0, "true_peak": -2.0}}  # fmt: skip
+    ctx = {"req": req, "folder": "f", "version": 1, "history": [], "qa": rep, "cut": None,
+           "assemble": asm, "style_source": "профиль", "stopped": "", "verified": True}  # fmt: skip
+    unchecked = reel.render_report(ctx).split("## Что не проверено")[1]
+    assert ("Лицо: ни на одном кадре не найдено" in unchecked) is told

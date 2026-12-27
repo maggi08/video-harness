@@ -1,6 +1,6 @@
 [project]
 name = "video-harness"
-version = "0.2.0"
+version = "0.3.0"
 description = "Харнес монтажа: говорящая голова → вертикальный рилс"
 requires-python = ">=3.13,<3.14"
 dependencies = ["PyYAML==6.0.4"]
@@ -24,3 +24,6 @@ extend-exclude = ["remotion", "runs"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# прогон пишет сотни МБ роликов: хранятся только от последнего и только упавших тестов
+tmp_path_retention_count = 1
+tmp_path_retention_policy = "failed"

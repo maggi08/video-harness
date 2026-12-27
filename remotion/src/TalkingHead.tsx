@@ -44,6 +44,18 @@ const textBox = (box: TextBox): React.CSSProperties => ({
   WebkitBoxDecorationBreak: "clone",
 });
 
+// Та же плашка поверх скриншота, с кантом и тенью. Поле здесь — не тенью, а отступом с обратным
+// полем (перенос и место букв те же): на стыке фона с тенью светлая тень оставляла бы волосок.
+const edgedBox = (
+  box: TextBox,
+  edge: NonNullable<Theme["captionBoxEdge"]>,
+): React.CSSProperties => ({
+  ...textBox(box),
+  padding: `${box.padTopEm + box.spreadEm}em ${box.spreadEm}em ${box.padBottomEm + box.spreadEm}em`,
+  margin: `0 -${box.spreadEm}em`,
+  boxShadow: `inset 0 0 0 ${edge.width}px ${edge.color}, ${edge.shadow}`,
+});
+
 // Плашка входит в поля кадра: строка уже на её поле с каждой стороны (так же считает Python).
 const textBase = (
   theme: Theme,
@@ -85,7 +97,9 @@ const Captions: React.FC<{ groups: CaptionGroup[]; theme: Theme }> = ({
       <span
         style={
           theme.captionBox
-            ? textBox(theme.captionBox)
+            ? group.plate && theme.captionBoxEdge
+              ? edgedBox(theme.captionBox, theme.captionBoxEdge)
+              : textBox(theme.captionBox)
             : group.plate && theme.captionPlate
               ? captionPlate(theme.captionPlate)
               : undefined
