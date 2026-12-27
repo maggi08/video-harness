@@ -143,8 +143,8 @@ def test_ac_5_5_every_junction_has_10ms_fade(tmp_path):
 
 
 def test_filter_graph_fade_never_longer_than_half_segment():
-    graph = cut.filter_graph([(0.0, 0.01), (1.0, 2.0)], 0.01, True)
-    assert "afade=t=in:st=0:d=0.0050" in graph and "afade=t=out:st=0.9900:d=0.0100" in graph
+    graph = cut.filter_graph([(0.0, 1 / 30), (1.0, 2.0)], 0.05, True)
+    assert "afade=t=in:st=0:d=0.0167" in graph and "afade=t=out:st=0.9500:d=0.0500" in graph
     assert "[0:a]" not in cut.filter_graph([(0.0, 1.0)], 0.01, False)
 
 

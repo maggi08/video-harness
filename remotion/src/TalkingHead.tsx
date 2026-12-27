@@ -3,12 +3,16 @@ import {
   AbsoluteFill,
   Audio,
   interpolate,
-  OffthreadVideo,
   Sequence,
   staticFile,
   useCurrentFrame,
   useVideoConfig,
 } from "remotion";
+import { BaseVideo } from "./BaseVideo";
+import { Cards } from "./Cards";
+import { Inserts } from "./Inserts";
+import { Header } from "./Header";
+import { SIDE_PX, THEMES, type TextBox, type Theme } from "./theme";
 import type {
   CaptionGroup,
   Hook,
@@ -17,32 +21,64 @@ import type {
 } from "./types";
 
 // Кегль титра и групп субтитров приходит в props: Python вписывает текст в безопасную зону.
-// Системный жирный шрифт: казахские буквы (Ә Қ Ү Ұ Ғ Ң Ө І Һ) есть в Helvetica Neue/Arial,
-// без новых npm-пакетов (D5).
-const FONT_FAMILY =
-  '"Helvetica Neue", "Arial", "Arial Unicode MS", system-ui, sans-serif';
-const CAPTION_LINE = 1.15;
-const HOOK_LINE = 1.15;
-const SIDE_PX = 80;
 const HOOK_FADE_FRAMES = 6;
-const HIGHLIGHT = "#FFD600";
-const OUTLINE =
-  "0 0 8px rgba(0,0,0,0.9), 0 3px 6px rgba(0,0,0,0.8), 3px 3px 0 #000, -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000";
 
-const textBase: React.CSSProperties = {
+// Плашка под подписью на скриншоте: по строкам текста, поля — тенью, чтобы перенос не менялся.
+const captionPlate = (
+  plate: NonNullable<Theme["captionPlate"]>,
+): React.CSSProperties => ({
+  backgroundColor: plate.color,
+  borderRadius: plate.radius,
+  boxShadow: `0 0 0 ${plate.spread}px ${plate.color}`,
+  boxDecorationBreak: "clone",
+  WebkitBoxDecorationBreak: "clone",
+});
+
+// Плашка стиля — по строкам текста; поля в долях кегля (их знает `harness/styles.py`).
+const textBox = (box: TextBox): React.CSSProperties => ({
+  backgroundColor: box.color,
+  borderRadius: box.radius,
+  padding: `${box.padTopEm}em 0 ${box.padBottomEm}em`,
+  boxShadow: `0 0 0 ${box.spreadEm}em ${box.color}`,
+  boxDecorationBreak: "clone",
+  WebkitBoxDecorationBreak: "clone",
+});
+
+// Та же плашка поверх скриншота, с кантом и тенью. Поле здесь — не тенью, а отступом с обратным
+// полем (перенос и место букв те же): на стыке фона с тенью светлая тень оставляла бы волосок.
+const edgedBox = (
+  box: TextBox,
+  edge: NonNullable<Theme["captionBoxEdge"]>,
+): React.CSSProperties => ({
+  ...textBox(box),
+  padding: `${box.padTopEm + box.spreadEm}em ${box.spreadEm}em ${box.padBottomEm + box.spreadEm}em`,
+  margin: `0 -${box.spreadEm}em`,
+  boxShadow: `inset 0 0 0 ${edge.width}px ${edge.color}, ${edge.shadow}`,
+});
+
+// Плашка входит в поля кадра: строка уже на её поле с каждой стороны (так же считает Python).
+const textBase = (
+  theme: Theme,
+  fontSize: number,
+  box?: TextBox,
+): React.CSSProperties => ({
   position: "absolute",
-  left: SIDE_PX,
-  right: SIDE_PX,
+  left: SIDE_PX + (box?.spreadEm ?? 0) * fontSize,
+  right: SIDE_PX + (box?.spreadEm ?? 0) * fontSize,
   margin: 0,
-  fontFamily: FONT_FAMILY,
-  fontWeight: 800,
-  color: "#fff",
+  fontFamily: theme.fontFamily,
+  fontWeight: theme.fontWeight,
+  color: theme.text,
   textAlign: "center",
-  textShadow: OUTLINE,
+  textShadow: theme.outline,
   overflowWrap: "anywhere",
-};
+  ...(theme.textTransform ? { textTransform: theme.textTransform } : {}),
+});
 
-const Captions: React.FC<{ groups: CaptionGroup[] }> = ({ groups }) => {
+const Captions: React.FC<{ groups: CaptionGroup[]; theme: Theme }> = ({
+  groups,
+  theme,
+}) => {
   const frame = useCurrentFrame();
   const group = groups.find((g) => frame >= g.startFrame && frame < g.endFrame);
   if (!group) {
@@ -52,31 +88,46 @@ const Captions: React.FC<{ groups: CaptionGroup[] }> = ({ groups }) => {
   return (
     <p
       style={{
-        ...textBase,
+        ...textBase(theme, group.fontSize, theme.captionBox),
         bottom: group.bottomPx,
         fontSize: group.fontSize,
-        lineHeight: CAPTION_LINE,
+        lineHeight: theme.lineHeight.caption,
       }}
     >
-      {group.words.map((word, i) => {
-        const next = group.words[i + 1];
-        const active =
-          frame >= word.startFrame && (!next || frame < next.startFrame);
-        return (
-          <span
-            key={`${group.startFrame}-${word.startFrame}-${word.text}`}
-            style={{ color: active ? HIGHLIGHT : "#fff" }}
-          >
-            {i > 0 ? " " : ""}
-            {word.text}
-          </span>
-        );
-      })}
+      <span
+        style={
+          theme.captionBox
+            ? group.plate && theme.captionBoxEdge
+              ? edgedBox(theme.captionBox, theme.captionBoxEdge)
+              : textBox(theme.captionBox)
+            : group.plate && theme.captionPlate
+              ? captionPlate(theme.captionPlate)
+              : undefined
+        }
+      >
+        {group.words.map((word, i) => {
+          const next = group.words[i + 1];
+          const active =
+            frame >= word.startFrame && (!next || frame < next.startFrame);
+          return (
+            <span
+              key={`${group.startFrame}-${word.startFrame}-${word.text}`}
+              style={{ color: active ? theme.highlight : theme.text }}
+            >
+              {i > 0 ? " " : ""}
+              {word.text}
+            </span>
+          );
+        })}
+      </span>
     </p>
   );
 };
 
-const HookTitle: React.FC<{ hook: Hook }> = ({ hook }) => {
+const HookTitle: React.FC<{ hook: Hook; theme: Theme }> = ({
+  hook,
+  theme,
+}) => {
   const frame = useCurrentFrame();
   // Титр виден с кадра 0 (приёмка читает текст в первых кадрах): плавно только уходит.
   const fadeStart = Math.max(1, hook.endFrame - HOOK_FADE_FRAMES);
@@ -89,14 +140,21 @@ const HookTitle: React.FC<{ hook: Hook }> = ({ hook }) => {
   return (
     <p
       style={{
-        ...textBase,
+        ...textBase(theme, hook.fontSize, theme.hookBox),
         top: hook.topPx,
         fontSize: hook.fontSize,
-        lineHeight: HOOK_LINE,
+        lineHeight: theme.lineHeight.hook,
+        // ровные строки без одинокого слова внизу; число строк то же, что при обычном переносе
+        textWrap: "balance",
         opacity,
+        ...(theme.hookText ? { color: theme.hookText } : {}),
       }}
     >
-      {hook.text}
+      {theme.hookBox ? (
+        <span style={textBox(theme.hookBox)}>{hook.text}</span>
+      ) : (
+        hook.text
+      )}
     </p>
   );
 };
@@ -126,20 +184,41 @@ export const TalkingHead: React.FC<TalkingHeadProps> = ({
   groups,
   hook,
   music,
+  zooms,
+  inserts,
+  cards,
+  sounds,
+  theme: themeKey,
+  header,
 }) => {
+  const theme: Theme = THEMES[themeKey ?? "calm"];
   return (
     <AbsoluteFill style={{ backgroundColor: "#000" }}>
-      <OffthreadVideo
-        src={staticFile(videoSrc)}
-        style={{ width: "100%", height: "100%", objectFit: "cover" }}
+      <BaseVideo
+        src={videoSrc}
+        zooms={zooms}
+        dimmed={(cards ?? []).filter((card) => card.type === "digit")}
+        theme={theme}
       />
+      <Inserts inserts={inserts} theme={theme} />
+      <Cards cards={cards} theme={theme} />
+      {(sounds ?? []).map((sound) => (
+        <Sequence
+          key={sound.startFrame}
+          from={sound.startFrame}
+          durationInFrames={sound.durationFrames}
+        >
+          <Audio src={staticFile(sound.src)} volume={sound.gain} />
+        </Sequence>
+      ))}
       {music ? <MusicTrack music={music} /> : null}
-      <Captions groups={groups} />
+      <Captions groups={groups} theme={theme} />
       {hook ? (
         <Sequence durationInFrames={hook.endFrame}>
-          <HookTitle hook={hook} />
+          <HookTitle hook={hook} theme={theme} />
         </Sequence>
       ) : null}
+      {header ? <Header header={header} theme={theme} /> : null}
     </AbsoluteFill>
   );
 };

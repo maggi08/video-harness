@@ -4,6 +4,7 @@ import itertools
 import json
 import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -12,7 +13,19 @@ from pathlib import Path
 
 import pytest
 
-from harness import assemble, audio, cli, config, cut, probe, qa, request, transcribe
+from harness import (
+    assemble,
+    audio,
+    cli,
+    config,
+    cut,
+    placement,
+    probe,
+    qa,
+    request,
+    styles,
+    transcribe,
+)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_cut import OUT, _doc, needs_media
@@ -87,11 +100,11 @@ def test_groups_break_on_pause_and_sentence_end_and_stay_balanced():
     assert groups[1]["endFrame"] == round(0.8 * FPS)  # перед паузой подпись гаснет с речью
 
 
-def test_auto_hook_is_first_phrase_up_to_seven_words():
+def test_auto_hook_is_first_phrase_up_to_five_words():
     words = _w([(w, a, b) for w, a, b in WHISPER_WORDS])
     assert assemble.auto_hook(words) == "Привет друзья, сегодня покажу монтаж"
     long = _w([(f"слово{i}", i * 0.2, i * 0.2 + 0.15) for i in range(12)])
-    assert len(assemble.auto_hook(long).split()) == 7
+    assert len(assemble.auto_hook(long).split()) == 5
     assert assemble.auto_hook([]) is None
 
 
@@ -212,14 +225,14 @@ def test_cli_assemble_reports_error(tmp_path, capsys):
 
 def test_fit_text_wraps_shrinks_and_truncates_with_ellipsis():
     box = assemble.BOX_SHARE * (TOL["safe_zone"]["bottom"] - TOL["safe_zone"]["top"]) * 1920
-    size, text, note = assemble.fit_text("Привет", assemble.HOOK_SIZE, box)
-    assert (size, text, note) == (assemble.HOOK_SIZE, "Привет", None)
-    size, text, note = assemble.fit_text(LONG_HOOK, assemble.HOOK_SIZE, box)
-    assert assemble.MIN_SIZE <= size < assemble.HOOK_SIZE and text == LONG_HOOK and note
-    assert assemble.count_lines(text, size) * size * assemble.LINE_HEIGHT <= box
-    size, text, note = assemble.fit_text(LONG_HOOK * 6, assemble.HOOK_SIZE, box)
+    size, text, note = assemble.fit_text("Привет", styles.CALM.hook_size, box)
+    assert (size, text, note) == (styles.CALM.hook_size, "Привет", None)
+    size, text, note = assemble.fit_text(LONG_HOOK, styles.CALM.hook_size, box)
+    assert assemble.MIN_SIZE <= size < styles.CALM.hook_size and text == LONG_HOOK and note
+    assert assemble.count_lines(text, size) * size * styles.CALM.line_height <= box
+    size, text, note = assemble.fit_text(LONG_HOOK * 6, styles.CALM.hook_size, box)
     assert size == assemble.MIN_SIZE and text.endswith("…") and "обрезано" in note
-    assert assemble.count_lines(text, size) * size * assemble.LINE_HEIGHT <= box
+    assert assemble.count_lines(text, size) * size * styles.CALM.line_height <= box
     # слово шире строки рвётся, а не выходит за поля
     assert assemble.count_lines("щ" * 80, 48) >= 3
 
@@ -231,7 +244,7 @@ def test_long_caption_group_shrinks_inside_its_box():
     groups = assemble.layout_groups(words, FPS, 200, 300.0, notes)
     assert all(g["fontSize"] >= assemble.MIN_SIZE for g in groups)
     assert notes and all("субтитры" in n for n in notes)
-    assert groups[0]["fontSize"] < assemble.CAPTION_SIZE
+    assert groups[0]["fontSize"] < styles.CALM.caption_size
 
 
 def test_hook_window_comes_from_tolerances_not_a_constant():
@@ -444,7 +457,7 @@ def test_fit_frame_crops_16_9_to_9_16_and_shift_moves_the_crop(tmp_path):
     for shift in (0.0, 60.0):
         work = tmp_path / f"w{int(shift)}"
         work.mkdir()
-        fitted, note = assemble.fit_frame(PATHS, src, request.Request(frame_shift=shift), work)
+        fitted, note, _ = assemble.fit_frame(PATHS, src, request.Request(frame_shift=shift), work)
         info = probe.probe(PATHS, fitted)
         assert (info["width"], info["height"]) == (1080, 1920)
         assert info["fps"] == pytest.approx(30, abs=0.01) and info["has_audio"]
@@ -458,8 +471,8 @@ def test_fit_frame_crops_16_9_to_9_16_and_shift_moves_the_crop(tmp_path):
 def test_fit_frame_leaves_a_vertical_recording_alone(tmp_path):
     path = tmp_path / "vertical.mp4"
     _ff("-f", "lavfi", "-i", "color=c=black:s=1080x1920:r=30:d=1", "-pix_fmt", "yuv420p", str(path))
-    same, note = assemble.fit_frame(PATHS, path, request.Request(), tmp_path)
-    assert same == path and note is None
+    same, note, crop = assemble.fit_frame(PATHS, path, request.Request(), tmp_path)
+    assert same == path and note is None and crop is None
 
 
 def test_ac_6_4_music_level_in_the_render_is_15_db_lower_inside_speech(tmp_path):
@@ -593,8 +606,8 @@ def test_hook_title_top_gap_covers_capital_diacritics_and_ocr_pad():
     zone_top = TOL["safe_zone"]["top"]
     for size in (48, 76):
         top = assemble.hook_top_px(size, zone_top)
-        assert top - zone_top * assemble.FRAME_H >= (assemble.ACCENT_EM + assemble.OCR_PAD_EM) * size
-    hook_props = assemble.hook_top_px(assemble.HOOK_SIZE, zone_top)
+        assert top - zone_top * assemble.FRAME_H >= (styles.CALM.accent_em + styles.CALM.ocr_pad_em) * size
+    hook_props = assemble.hook_top_px(styles.CALM.hook_size, zone_top)
     assert hook_props > assemble.FRAME_H * zone_top + 24
 
 
@@ -695,3 +708,325 @@ def test_level_speech_leaves_an_even_file_alone(tmp_path):
                     "-f", "lavfi", "-i", "sine=f=440:d=12", "-c:v", "libx264", "-c:a", "aac",
                     "-shortest", str(src)], check=True)
     assert assemble.level_speech(PATHS, src, tmp_path) == (src, [])
+
+
+# --- группа не идёт через стык, на котором кончилась фраза -----------------------------------------
+
+# как на записи: Whisper растянул «Спасибо» на вырезанную паузу, зазоров между словами нет
+JOINED = _w([("так", 1.0, 1.5), ("вот", 1.5, 2.0), ("Да", 2.0, 2.33), ("и", 2.33, 2.6), ("всё", 2.6, 2.9)])
+
+
+def _cutlist(*removals: tuple[str, float, float]) -> dict:
+    """Два куска записи, стык на 2,2 с ролика; вырезано 2,2–3,4 с записи."""
+    return {
+        "keep_frames": [[0, 66], [102, 150]],
+        "thresholds": {"pause_keep_s": 0.25},
+        "removals": [{"kind": k, "start": a, "end": b} for k, a, b in removals],
+    }
+
+
+@pytest.mark.parametrize(
+    ("removals", "breaks"),
+    [
+        ([("пауза", 2.3, 3.3)], [2.2]),
+        ([("дубль", 2.2, 3.4)], [2.2]),
+        ([("пауза по словам", 2.3, 3.3)], [2.2]),
+        ([("запинка", 2.2, 3.4)], []),  # запинка внутри фразы её не рвёт
+        ([("звук без слова", 2.3, 3.0)], []),
+        ([("пауза", 2.3, 2.33)], []),  # в записи 0,28 с — не дольше PAUSE_BREAK_S
+        ([("пауза", 6.0, 7.0)], []),  # вырез не на этом стыке
+    ],
+)
+def test_a_cut_ends_the_phrase_only_on_a_pause_or_a_retake(removals, breaks):
+    found = cut.pause_breaks(_cutlist(*removals), assemble.PAUSE_BREAK_S)
+    assert [at for at, _ in found] == pytest.approx(breaks)
+    assert all(end == pytest.approx(at - 0.125) for at, end in found)
+
+
+def test_a_group_does_not_run_over_the_cut_and_does_not_show_the_word_early():
+    def texts(groups: list[dict]) -> list[str]:
+        return [" ".join(w["text"] for w in g["words"]) for g in groups]
+
+    assert any("вот Да" in t for t in texts(assemble.layout_groups(JOINED, FPS, 120)))
+    groups = assemble.layout_groups(JOINED, FPS, 120, breaks=[(2.2, 2.075)])
+    assert texts(groups) == ["так вот", "Да и всё"]
+    assert groups[1]["startFrame"] == groups[1]["words"][0]["startFrame"] == 66
+    assert groups[0]["endFrame"] == 66
+    _strictly_growing(groups)
+
+
+def test_a_word_before_the_pause_with_a_stretched_end_stays_before_the_cut():
+    words = _w([("так", 1.0, 1.5), ("вот", 1.5, 2.33), ("Да", 2.33, 2.6)])
+    groups = assemble.layout_groups(words, FPS, 120, breaks=[(2.2, 2.075)])
+    assert [" ".join(w["text"] for w in g["words"]) for g in groups] == ["так вот", "Да"]
+
+
+def _holes(groups: list[dict]) -> list[tuple[int, int]]:
+    """Отрезки без субтитра от 1 кадра до `PAUSE_BREAK_S` между соседними кусками."""
+    longest = round(assemble.PAUSE_BREAK_S * FPS)
+    return [
+        (a["endFrame"], b["startFrame"])
+        for a, b in itertools.pairwise(groups)
+        if 0 < b["startFrame"] - a["endFrame"] <= longest
+    ]
+
+
+def _shown(words: list[dict], breaks: list, spans: list, plates: list | None = None) -> list[dict]:
+    groups = assemble.layout_groups(words, FPS, 200, breaks=breaks)
+    placed = [{**g, "place": "над головой", "bottomPx": 1500.0} for g in groups]
+    return assemble.over_inserts(groups, placed, spans, plates)
+
+
+# слово после паузы растянуто назад и сдвинуто на стык: 2,2 с, кадр 66, а вставка — по старому слову
+MOVED = _w([("так", 1.0, 1.5), ("вот", 1.5, 2.0), ("Да", 2.0, 2.6), ("всё", 2.6, 3.4)])
+
+
+@pytest.mark.parametrize("edge", range(58, 67))
+def test_a_cut_word_leaves_no_short_hole_at_an_insert_edge(edge):
+    for span in ((edge, 120), (10, edge)):
+        groups = _shown(MOVED, [(2.2, 2.075)], [span])
+        assert _holes(groups) == [], span
+        assert all(a["endFrame"] <= b["startFrame"] for a, b in itertools.pairwise(groups)), span
+
+
+def test_after_an_insert_the_next_group_starts_early_instead_of_a_flash():
+    low = assemble.layout_groups(MOVED, FPS, 200)[0]["bottomPx"]
+    out = _shown(MOVED, [(2.2, 2.075)], [(20, 61)])
+    assert [(g["startFrame"], g["endFrame"], g["bottomPx"]) for g in out[:2]] == [(30, 61, low), (61, out[1]["endFrame"], 1500.0)]
+    assert out[1]["words"][0]["startFrame"] == 61
+
+
+@pytest.mark.parametrize("edge", range(67, 75))
+def test_a_dropped_piece_before_a_plate_leaves_no_hole(edge):
+    groups = _shown(MOVED, [(2.2, 2.075)], [], [(edge, 150)])
+    before = [g for g in groups if g["startFrame"] < edge]
+    assert before[-1]["endFrame"] == edge
+
+
+@pytest.mark.parametrize("moved_to", [2.29, 2.31])
+def test_the_previous_group_holds_until_the_moved_word(moved_to):
+    words = _w([("так", 1.0, 1.5), ("вот", 1.5, 2.0), ("Да", 2.0, 2.6)])
+    groups = assemble.layout_groups(words, FPS, 200, breaks=[(moved_to, moved_to - 0.4)])
+    assert groups[1]["startFrame"] == round(moved_to * FPS), "слово сдвинуто на стык"
+    assert _holes(groups) == []
+
+
+def test_the_held_piece_takes_the_plate_only_with_the_screenshot():
+    shot = {
+        "media": "screenshot", "startFrame": 60, "endFrame": 120, "zoomTo": 1.0,
+        "box": {"top": 0.0, "height": 1920.0},
+    }  # fmt: skip
+    groups = assemble.layout_groups(MOVED, FPS, 200, breaks=[(2.2, 2.075)])
+    placed = [{**g, "place": "над головой", "bottomPx": 1500.0} for g in groups]
+    out = assemble.over_inserts(groups, placed, [(60, 120)], layer=[shot])
+    held = [g for g in out if g["words"] is groups[0]["words"]]
+    assert [(g["startFrame"], g["endFrame"]) for g in held] == [(30, 60), (60, 66)]
+    assert [g["bottomPx"] for g in held] == [1500.0, 1500.0]
+
+
+def test_the_phrase_breaks_come_from_the_cutlist_of_the_folder(tmp_path):
+    assert assemble.phrase_breaks(tmp_path) == []
+    (tmp_path / "cutlist.json").write_text(json.dumps(_cutlist(("пауза", 2.3, 3.3))), encoding="utf-8")
+    assert [at for at, _ in assemble.phrase_breaks(tmp_path)] == pytest.approx([2.2])
+
+
+# --- показы у вставок, плашек и склеек со сменой места (ревью этапа 8, M-1 и m-1) ----------------
+
+TOTAL = 200
+BOUNDS = (30, 78, 126, 174)  # три группы встык
+OFFSETS = [d for d in range(-9, 10) if d]
+PLACES = {"под подбородком": 300.0, "над головой": 1500.0}
+
+
+def _layouts():
+    """(вставки, плашки, склейка или None, места до и после неё, конец титра) у границы 78."""
+    pairs = [tuple(PLACES), tuple(PLACES)[::-1]]
+    far = (150, 190)
+    for d in OFFSETS:
+        edge = 78 + d
+        for span in ((edge, 110), (40, edge)):
+            yield [span], [], None, pairs[0], 0
+            yield [], [span], None, pairs[0], 0
+            for places in pairs:
+                yield [span], [], edge + 40 if edge < 78 else edge - 40, places, 0
+        yield [(50, edge), (edge, 110)], [], None, pairs[0], 0
+        yield [(50, edge)], [(edge, 110)], None, pairs[0], 0
+        yield [], [], None, pairs[0], edge
+        for places in pairs:
+            yield [], [], edge, places, 0
+            yield [far], [], edge, places, 0
+            for e in OFFSETS:
+                yield [(78 + e, 110)], [], edge, places, 0
+                yield [(40, 78 + e)], [], edge, places, 0
+
+
+def _check(spans, plates, cut_at, places, title, digits=()):
+    """`spans` — вставки, среди них крупные цифры `digits`; `title` — конец титра."""
+    groups = [
+        {"startFrame": a, "endFrame": b, "bottomPx": PLACES["под подбородком"],
+         "words": [{"text": f"с{n}", "startFrame": a}]}
+        for n, (a, b) in enumerate(itertools.pairwise(BOUNDS))
+    ]  # fmt: skip
+
+    def place(n: int) -> str:
+        return places[0] if cut_at is None or n < cut_at else places[1]
+
+    placed = []
+    for g in groups:
+        a, b = max(g["startFrame"], title), g["endFrame"]
+        edges = [a, *([cut_at] if cut_at is not None and a < cut_at < b else []), b]
+        placed += [
+            {**g, "startFrame": x, "endFrame": y, "place": place(x), "bottomPx": PLACES[place(x)]}
+            for x, y in itertools.pairwise(edges) if x < y
+        ]  # fmt: skip
+    busy = [*digits, (0, title)]
+    out = assemble.over_inserts(groups, placed, spans, plates, busy=busy)
+
+    def inside(windows: list, n: int) -> bool:
+        return any(a <= n < b for a, b in windows)
+
+    shown: dict[int, tuple] = {}
+    for p in out:
+        for n in range(p["startFrame"], p["endFrame"]):
+            assert n not in shown, f"две подписи на кадре {n}"
+            shown[n] = (p["words"][0]["text"], p["place"])
+    for n, (_, where) in shown.items():
+        assert not inside(plates, n), f"подпись под плашкой, кадр {n}"
+        # под вставкой лица не видно: там годится любое место, кроме цифры и титра
+        if inside(busy, n):
+            assert where != "над головой", f"подпись на цифре или титре, кадр {n}"
+        assert inside(spans, n) or where == place(n), f"подпись на лице, кадр {n}"
+    for g in groups:
+        word = g["words"][0]["text"]
+        lost = not any(name == word for name, _ in shown.values())
+        covered = any(a < g["endFrame"] and b > g["startFrame"] for a, b in plates) or g["startFrame"] < title
+        assert not lost or covered, f"пропали слова {word}"
+
+    # два события ближе `MIN_PIECE_FRAMES` оставляют отрезок, где (а) и (б) спорят с открытым лицом
+    events = sorted({x for s in [*spans, *plates] for x in s} | ({cut_at} if cut_at else set()))
+    crowded = any(0 < b - a < assemble.MIN_PIECE_FRAMES for a, b in itertools.pairwise(events))
+    if crowded:
+        return
+    start = 0
+    for n in range(1, TOTAL + 1):
+        if shown.get(n) != shown.get(start):
+            if start in shown:
+                assert n - start >= 5, f"мелькание {start}–{n}"
+            elif BOUNDS[0] < start and n < BOUNDS[-1]:
+                by_design = inside(plates, start) or inside(plates, n) or start < title
+                by_design = by_design or any(a - 9 <= n and start <= b + 9 for a, b in digits)
+                assert by_design or n - start > 9, f"дыра {start}–{n}"
+            start = n
+
+
+def test_captions_neither_flash_nor_gap_nor_cover_the_face_near_any_edge():
+    failed = []
+    for layout in _layouts():
+        for digits in ((), tuple(layout[0])) if layout[0] else ((),):
+            try:
+                _check(*layout, digits)
+            except AssertionError as exc:
+                failed.append((layout, digits, str(exc).splitlines()[0]))
+    assert not failed, f"{len(failed)}: {failed[:8]}"
+
+
+def _pieces(spans, places, busy, bounds=BOUNDS):
+    groups = [
+        {"startFrame": a, "endFrame": b, "bottomPx": PLACES["под подбородком"],
+         "words": [{"text": f"с{n}", "startFrame": a}]}
+        for n, (a, b) in enumerate(itertools.pairwise(bounds))
+    ]  # fmt: skip
+    title = max((b for a, b in busy if a == 0), default=0)  # над титром `place_captions` не ставит
+    placed = [
+        {**g, "startFrame": max(g["startFrame"], title), "place": p, "bottomPx": PLACES[p]}
+        for g, p in zip(groups, places, strict=True) if g["endFrame"] > title
+    ]  # fmt: skip
+    out = assemble.over_inserts(groups, placed, spans, busy=busy)
+    return [(p["startFrame"], p["endFrame"], p["place"]) for p in out]
+
+
+@pytest.mark.parametrize("edge", [r for r in range(70, 87) if r != 78])
+def test_a_caption_above_the_head_does_not_run_onto_a_digit(edge):
+    top = ["над головой"] * 3
+    for digit in ((edge, 150), (40, edge)):  # вход в цифру и выход из неё
+        for a, b, where in _pieces([digit], top, [digit]):
+            over = max(a, digit[0]) < min(b, digit[1])
+            assert where == ("под подбородком" if over else "над головой"), (digit, a, b)
+
+
+@pytest.mark.parametrize("end", [84, 90])
+def test_a_caption_above_the_head_does_not_run_onto_the_title_at_the_end_of_an_insert(end):
+    top = ["над головой"] * 3
+    title = 90
+    bounds = (30, 60, end, 174)
+    out = _pieces([(20, title)], top, [(0, title)], bounds)
+    assert all(where == "под подбородком" for a, _, where in out if a < title), out
+
+
+def test_a_digit_inside_the_title_does_not_free_the_rest_of_the_title():
+    top = ["под подбородком"] * 5
+    top[3] = "над головой"
+    digit, insert, title = (26, 62), (74, 107), 90
+    out = _pieces([digit, insert], top, [digit, (0, title)], (12, 66, 72, 78, 114, 124))
+    assert all(where == "под подбородком" for a, _, where in out if a < title), out
+
+
+@pytest.mark.parametrize("seed", range(1, 13))
+def test_no_caption_lands_on_a_digit_or_the_title_in_random_layouts(seed):
+    rng = random.Random(seed)
+    for trial in range(4000):
+        cuts = sorted(rng.sample(range(10, 190, 2), 6))
+        bounds = tuple(cuts)
+        places = [rng.choice(list(PLACES)) for _ in bounds[1:]]
+        edges = sorted(rng.sample(range(200), 4))
+        spans = [(edges[0], edges[1]), (edges[2], edges[3])]
+        digits = [s for s in spans if rng.random() < 0.6]
+        title = rng.choice([0, 90, edges[1]])
+        busy = [*digits, (0, title)]
+        chosen = {
+            n: p for (a, b), p in zip(itertools.pairwise(bounds), places, strict=True) for n in range(a, b)
+        }
+        seen: set[int] = set()
+        for a, b, where in _pieces(spans, places, busy, bounds):
+            for n in range(a, b):
+                context = (trial, n, bounds, places, spans, digits, title)
+                assert n not in seen, context
+                seen.add(n)
+                under = any(x <= n < y for x, y in spans)
+                if any(x <= n < y for x, y in busy) and under:
+                    assert where == "под подбородком", context
+                elif not under:
+                    assert where == chosen[n], context
+
+
+def test_the_auto_hook_ends_at_a_cut_out_pause():
+    words = _w([("сезім", 0.6, 1.0), ("болады", 1.0, 1.4), ("ма", 1.4, 1.6), ("сол", 1.6, 2.0),
+                ("кезде", 2.0, 2.4), ("біз", 2.4, 2.8)])  # fmt: skip
+    breaks = [(1.6, 1.5)]
+    assert assemble.auto_hook(words, breaks, FPS) == "сезім болады ма"
+    assert assemble.hook_note(None, words, breaks=breaks, fps=FPS) is None
+    assert assemble.hook_note(None, words) is not None, "без стыка фраза длиннее пяти слов"
+
+
+# --- длинное слово под цифрой ----------------------------------------------------------------------
+
+LONG_WORD = "достопримечательности,"
+
+
+@pytest.mark.parametrize("name", list(styles.BY_NAME))
+def test_a_long_word_under_a_digit_is_shrunk_to_one_line(name):
+    style = styles.of(name)
+    words = _w([(LONG_WORD, 1.0, 2.0), ("Ж" * 60, 4.0, 5.0)])
+    groups = assemble.layout_groups(words, FPS, 300, zone_bottom=0.75, style=style)
+    notes: list[str] = []
+    long, endless = assemble.one_line_over_digits(groups, [(0, 300)], 0.75, style, notes, FPS)
+    captions_top = assemble._captions_top(0.75, style)
+    for piece in (long, endless):
+        text = " ".join(w["text"] for w in piece["words"])
+        size = piece["fontSize"]
+        assert assemble.count_lines(text, size, style=style) == 1
+        assert placement.block_top(piece["bottomPx"], size, 1, style) >= captions_top
+    assert long["words"][0]["text"] == LONG_WORD, "слово уменьшено, а не обрезано"
+    assert endless["words"][0]["text"].endswith("…") and len(notes) == 1
+    # вне цифры подпись прежняя
+    assert assemble.one_line_over_digits(groups, [(200, 300)], 0.75, style, [], FPS) == groups

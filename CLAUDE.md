@@ -13,13 +13,13 @@
 
 | Путь | Что |
 |---|---|
-| `harness/` | Python-пакет, CLI `harness` (`cli.py`): конфиг (`config.py`), ffmpeg-skill (`ffskill.py`), проверка окружения (`doctor.py`), замер (`measure.py`, пакетный `batch.py`, профиль `profile.py`), приёмка (`qa.py`), нарезка (`cut.py`), приведение записи (`ingest.py`), сборка (`assemble.py`), `reel run`/`export` (`reel.py`), заявка (`request.py`), TranscribeTool (`transcribe.py`), звук (`audio.py`), `probe.py`, ошибки (`errors.py`), вывод чужих строк (`text.py`) |
+| `harness/` | Python-пакет, CLI `harness` (`cli.py`): конфиг (`config.py`), ffmpeg-skill (`ffskill.py`), проверка окружения (`doctor.py`), замер (`measure.py`, пакетный `batch.py`, профиль `profile.py`), приёмка (`qa.py`), нарезка (`cut.py`), приведение записи (`ingest.py`), сборка (`assemble.py`), лицо и текст на кадрах через macOS Vision (`vision.py`, отдельный процесс `vision_worker.py`), место текста мимо лица (`placement.py`), наезды (`zoom.py`), видимость смен картинки для «статики» (`motion.py`), таймлайн ролика и props Remotion (`timeline.py`), `inserts.yaml` (`inserts.py`), плашки, цифры и шапка (`cards.py`), звуки появления (`sounds.py`), стили и метрики их шрифтов (`styles.py`), `reel run`/`export` (`reel.py`), заявка (`request.py`), TranscribeTool (`transcribe.py`), звук (`audio.py`), `probe.py`, ошибки (`errors.py`), вывод чужих строк (`text.py`) |
 | `config/` | `paths.yaml` (пути и версии инструментов), `tolerances.yaml` (допуски приёмки), `cut.yaml` (пороги нарезки; меняются только через `--set`) |
 | `templates/` | `request.md` — шаблон заявки, его копирует `reel run` |
 | `profiles/` | `insta-saves/` — профиль 123 рилсов (`profile.json`, `profile.md`): ориентир, когда образцов нет |
-| `remotion/` | Remotion 4.0.548 (версия закреплена, без `^`): композиция 1080×1920, 30 fps |
+| `remotion/` | Remotion 4.0.549 (версия закреплена, без `^`): композиция 1080×1920, 30 fps |
 | `skills/` | скиллы плагина |
-| `tests/` | pytest; `tests/fixtures/make_fixtures.py` строит синтетические ролики и `fixtures.json` |
+| `tests/` | pytest; `tests/fixtures/make_fixtures.py` строит синтетические ролики и `fixtures.json`; `tests/fontfile.py` печатает таблицы ширин из файлов шрифтов; `tests/golden/calm/` — эталон кадров `спокойного` |
 | `runs/` | прогоны на настоящих записях (в `.gitignore`) |
 | `.claude/tasks/` | план и журнал задач |
 
@@ -30,6 +30,9 @@
 - Тесты: `uv run pytest -q`. Линт (обе части): `uv run ruff check .` и `cd remotion && npx eslint src`; типы Remotion: `cd remotion && npx tsc --noEmit`.
 - Фикстуры: `uv run python tests/fixtures/make_fixtures.py` (mp4 — в `tests/fixtures/out/`, не в git).
 - Рендер: `cd remotion && npx remotion render Empty out/empty.mp4`.
+- Ролик: `uv run harness reel plan|run|styles|export --dir <папка>`.
+- Эталон `спокойного` после намеренной правки его вида: `HARNESS_UPDATE_GOLDEN=1 uv run pytest tests/test_calm_golden.py`.
+- Звуки появления: `uv run python -m harness.sounds`.
 
 ## Правила
 

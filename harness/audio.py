@@ -44,6 +44,11 @@ def ffmpeg_env(paths: dict[str, Any]) -> dict[str, str]:
     return env
 
 
+def sequence_path(folder: Path, name: str) -> str:
+    """Выход ffmpeg последовательностью кадров `name` в `folder`: `%` в имени папки — буква."""
+    return str(folder).replace("%", "%%") + os.sep + name
+
+
 def ffmpeg_cmd(paths: dict[str, Any]) -> list[str]:
     """Начало любой команды ffmpeg замерщика: ffmpeg из `paths.yaml` (ffmpeg-full, D12), лог с итогами без прогресса."""
     return [paths["ffmpeg"], "-nostats", "-hide_banner", "-v", "info"]

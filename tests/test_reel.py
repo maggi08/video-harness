@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from harness import cli, config, probe, qa, reel, request, transcribe
+from harness import cli, config, probe, qa, reel, request, timeline, transcribe
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_cut import OUT, _doc, needs_media
@@ -167,6 +167,19 @@ def test_ac_7_2_run_gives_draft_sheet_and_three_section_report_without_final(pas
     assert status["transcribe_commit"] == "0123456789abcdef"
     assert "Профиль 123 рилсов" in (v1 / "style.md").read_text(encoding="utf-8")
     assert "Вдохновись, но не копируй" in (v1 / "style.md").read_text(encoding="utf-8")
+
+
+@needs_media
+def test_ac_1_3_timeline_of_the_version_matches_cutlist_rough_and_draft(passed):
+    v1 = passed["folder"] / "out" / "v1"
+    doc = timeline.load(v1 / "timeline.json")
+    cutlist = json.loads((v1 / "cutlist.json").read_text(encoding="utf-8"))
+    assert [{"start": c["in"], "end": c["out"]} for c in doc["clips"]] == cutlist["keep"]
+    assert [[c["inFrame"], c["outFrame"]] for c in doc["clips"]] == cutlist["keep_frames"]
+    total = sum(c["outFrame"] - c["inFrame"] for c in doc["clips"])
+    assert total == doc["durationFrames"]
+    for video in (passed["folder"] / "work" / "cut" / "rough.mp4", v1 / "draft.mp4"):
+        assert round(probe.probe(PATHS, video)["video_duration_s"] * 30) == total, video.name
 
 
 @needs_media
@@ -349,7 +362,10 @@ def _accepted(tmp_path, *, qa_passed=True, status_passed=True):
     v1 = tmp_path / "out" / "v1"
     v1.mkdir(parents=True)
     (v1 / "draft.mp4").write_bytes(b"draft")
-    rows = [{"id": "size", "param": "размер", "verdict": "PASS" if qa_passed else "FAIL", "details": []}]
+    rows = [
+        {"id": "size", "param": "размер", "verdict": "PASS" if qa_passed else "FAIL", "details": []},
+        {"id": "face", "param": "лицо не закрыто", "verdict": "PASS", "details": []},
+    ]
     (v1 / "qa.json").write_text(json.dumps({"passed": qa_passed, "rows": rows}), encoding="utf-8")
     (v1 / "status.json").write_text(
         json.dumps(
@@ -363,6 +379,15 @@ def _accepted(tmp_path, *, qa_passed=True, status_passed=True):
         encoding="utf-8",
     )
     return v1
+
+
+def test_export_refuses_a_version_accepted_without_the_face_check(tmp_path):
+    v1 = _accepted(tmp_path)
+    rows = [{"id": "size", "param": "размер", "verdict": "PASS", "details": []}]
+    _rewrite(v1, {"passed": True, "rows": rows})  # приёмка старой версии: строки про лицо нет
+    res = reel.run_export(PATHS, tmp_path)
+    assert res["code"] == 1 and "лицо не закрыто" in res["lines"][0] and "reel run" in res["lines"][0]
+    assert not (v1 / "final.mp4").exists()
 
 
 def test_export_refuses_a_draft_changed_after_acceptance(tmp_path):
@@ -710,3 +735,17 @@ def test_final_mp4_gets_ordinary_permissions_like_draft_mp4(tmp_path, monkeypatc
         os.umask(old)
     assert res["code"] == 0, res["lines"]
     assert (v1 / "final.mp4").stat().st_mode & 0o777 == 0o644
+
+
+# Vision ответил, но лица нет: приёмка может быть PASS, отчёт обязан сказать, что не проверено
+@pytest.mark.parametrize(("status", "told"), [("none", True), ("ok", False)])
+def test_report_says_unchecked_when_no_face_was_found(status, told):
+    req = request.parse("язык: ru\n")
+    rep = {"passed": True, "reference": None, "rows": [], "notes": []}
+    asm = {"width": 1080, "height": 1920, "fps": 30.0, "duration_s": 5.0, "subtitles_mode": "generate",
+           "caption_words": 3, "hook": None, "music": None, "face_status": status,
+           "loudness": {"lufs": -14.0, "true_peak": -2.0}}  # fmt: skip
+    ctx = {"req": req, "folder": "f", "version": 1, "history": [], "qa": rep, "cut": None,
+           "assemble": asm, "style_source": "профиль", "stopped": "", "verified": True}  # fmt: skip
+    unchecked = reel.render_report(ctx).split("## Что не проверено")[1]
+    assert ("Лицо: ни на одном кадре не найдено" in unchecked) is told

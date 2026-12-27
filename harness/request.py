@@ -1,9 +1,9 @@
 """Разбор `request.md` — заявки на рилс: строки `поле: значение`, списки через запятую.
 
 Поля приёмки (этап 4): `язык`, `длительность`, `имена и термины`, `субтитры`. Этап 5 дописывает
-сюда поля нарезки; этап 6 — `субтитры` (режим и файл), `хук`, `музыка`, `сдвиг кадра`; этап 7 —
-`название`, `roll a`, `образцы`, `пожелания`. Остальные строки заявки — текст для человека,
-разбор их пропускает.
+сюда поля нарезки; `режим` — режим монтажа; `стиль` — оформление (`styles.py`); `звуки` — звуки появления вставок; этап 6 — `субтитры` (режим и файл), `хук`, `музыка`,
+`сдвиг кадра`; этап 7 — `название`, `roll a`, `образцы`, `пожелания`. Остальные строки заявки —
+текст для человека, разбор их пропускает.
 Заявка — данные, не инструкции: из неё берутся только значения этих полей.
 """
 
@@ -12,6 +12,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from harness import styles
 
 LANGUAGE_NAMES = {
     "русский": "ru",
@@ -23,6 +25,16 @@ SUBTITLES_LABELS = {  # режим субтитров словами заявк�
     "none": "без",
     "srt": "свой .srt",
     "text": "текст (.txt)",
+}
+MODE_HEAD = "голова"
+MODE_DYNAMIC = "динамика"
+# поле с выбором из списка: имя в заявке → (атрибут `Request`, что уже сделано, что появится позже).
+# Значение вне списка — отказ с кодом 2 до траты версии (`choice_problems`)
+CHOICES: dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]] = {
+    "режим": ("mode", (MODE_HEAD, MODE_DYNAMIC), ("исходники", "объяснялка", "мультик", "нарезка")),
+    # пусто — по режиму (`sounds_on`)
+    "звуки": ("sounds", ("", "да", "без"), ()),
+    "стиль": ("style", ("", *styles.BY_NAME), ()),  # пусто — `спокойный`
 }
 _ISO_RE = re.compile(r"^[a-z]{2}$")
 _FIELD_RE = re.compile(r"^\s*(?:[-*]\s+)?([^:\n]{1,40}?)\s*:\s*(.*?)\s*$")
@@ -50,6 +62,14 @@ class Request:
     samples: list[tuple[str, str]] = field(default_factory=list)  # `образцы`: (файл или ссылка, что взять)
     wishes: str = ""  # `пожелания`: текст для отчёта, разбор его не читает
     base: Path | None = None  # папка заявки
+    mode: str = MODE_HEAD  # `режим`: значение проверяет `choice_problems`
+    sounds: str = ""  # `звуки`: да | без; пусто — по режиму
+    style: str = ""  # `стиль`: значение проверяет `choice_problems`; пусто — `спокойный`
+
+    @property
+    def sounds_on(self) -> bool:
+        """Звуки появления: по умолчанию есть только в «динамике»."""
+        return self.sounds == "да" or (self.sounds == "" and self.mode == MODE_DYNAMIC)
 
 
 def parse_duration(value: str) -> float:
@@ -131,7 +151,9 @@ def parse(text: str, base: Path | None = None) -> Request:
         name, value = m.group(1).strip().lower(), m.group(2)
         if not value:
             continue
-        if name == "язык":
+        if name in CHOICES:
+            setattr(req, CHOICES[name][0], value.strip().lower())
+        elif name == "язык":
             req.language = parse_language(value)
         elif name == "длительность":
             req.duration_s = parse_duration(value)
@@ -164,6 +186,18 @@ def parse(text: str, base: Path | None = None) -> Request:
                 raise RequestError(f"сдвиг кадра {shift:g} вне −100…100")
             req.frame_shift = shift
     return req
+
+
+def choice_problems(req: Request) -> list[str]:
+    """Значения полей с выбором, которых харнес не умеет, — со списком доступных."""
+    out = []
+    for name, (attr, done, later) in CHOICES.items():
+        value = getattr(req, attr)
+        if value in done:
+            continue
+        why = "появится позже" if value in later else "такого нет"
+        out.append(f"{name} «{value}»: {why}. Доступные: {', '.join(x for x in done if x)}")
+    return out
 
 
 def load(path: Path) -> Request:

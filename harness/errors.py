@@ -6,7 +6,7 @@ import subprocess
 
 import yaml
 
-from harness import assemble, audio, cut, probe, qa, request, transcribe
+from harness import assemble, audio, cut, inserts, probe, qa, request, transcribe
 
 PIPELINE_ERRORS = (
     OSError,
@@ -17,6 +17,7 @@ PIPELINE_ERRORS = (
     request.RequestError,
     transcribe.TranscribeError,
     qa.QaError,
+    inserts.InsertsError,
     subprocess.TimeoutExpired,
     yaml.YAMLError,
     RuntimeError,

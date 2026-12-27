@@ -5,7 +5,7 @@ from pathlib import Path
 
 import yaml
 
-from harness import cli, config, doctor, ffskill
+from harness import cli, config, doctor, ffskill, vision
 
 
 def _paths_file(tmp_path: Path, **override) -> Path:
@@ -127,3 +127,31 @@ def test_real_transcribe_venv_imports_pass():
     checks = doctor.run_checks(config.load_paths())
     row = next(c for c in checks if c.name == "venv TranscribeTool")
     assert row.status == "OK", row.detail
+
+
+def test_ac_8_2_without_vision_fails_with_the_install_command(tmp_path, capsys):
+    # интерпретатор запускается, но модуля Vision в нём нет
+    path = _paths_file(tmp_path, transcribe_python="/usr/bin/python3")
+    assert cli.main(["doctor", "--paths", str(path)]) == 1
+    line = next(ln for ln in capsys.readouterr().out.splitlines() if "Vision (лицо" in ln)
+    assert line.startswith("FAIL")
+    assert "uv pip install --python /usr/bin/python3 pyobjc-framework-Vision" in line
+
+
+def test_vision_answers_on_this_machine():
+    row = doctor._check_vision(config.load_paths())
+    assert row.status == "OK", row.detail
+
+
+def test_low_disk_is_told_and_does_not_fail(monkeypatch, tmp_path):
+    monkeypatch.setattr(vision, "free_disk_gb", lambda: vision.LOW_DISK_GB - 3.0)
+    row = doctor._check_disk()
+    assert row.status == "INFO" and "мало" in row.detail and doctor.exit_code([row]) == 0
+    paths = {**config.load_paths(), "transcribe_python": str(tmp_path / "нет")}
+    row = doctor._check_vision(paths)
+    assert row.status == "FAIL" and "на диске свободно" in row.detail and "uv pip" in row.hint
+    # интерпретатора нет: ставить пакет некуда, сначала venv
+    assert row.hint.index("uv venv") < row.hint.index("uv pip") and "pyobjc-framework-Vision" in row.hint
+    monkeypatch.setattr(vision, "free_disk_gb", lambda: vision.LOW_DISK_GB + 3.0)
+    assert "мало" not in doctor._check_disk().detail
+    assert "на диске" not in doctor._check_vision(paths).detail
